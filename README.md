@@ -92,10 +92,13 @@ Operators: `> >= < <= == != = contains starts-with ends-with in exists not-exist
 ## Presets, forks, and composites
 
 - **Built-in presets** are defined in code. You can change their enable switch and public parameters, but not delete or rewrite their hooks.
-- **Fork** copies hooks, conditions, actions, and non-sensitive parameters into a disabled custom preset; later changes to the source are not inherited.
-- **Composite presets** reference one or more non-composite presets. Enabling a composite activates its members' hooks. A hook reached through several paths (its own switch plus one or more composites) runs once per event.
-- Deleting a preset that a composite references requires explicit removal from those composites.
-- **Export** writes a JSON document. Sensitive parameters (webhook URL, authorization value, and any action parameter marked sensitive) are omitted. A composite export embeds its member definitions.
+- **Fork** of a built-in or custom preset copies hooks, conditions, actions, and non-sensitive parameters into a disabled custom preset; later changes to the source are not inherited. Forking a composite copies its whole composition tree (nested composites, modes, order, and leaf presets) into disabled independent copies.
+- **Composite presets** reference ordered members, which may be built-in, custom, or other composite presets (cycles are rejected). Each preset's own hooks run concurrently. A composite's mode is either **concurrent** (all matching members start together) or **sequential** (wait for each member to settle before starting the next). A sequential composite can optionally stop after a failed step; otherwise it continues after failures and timeouts.
+- **Completion** is engine-defined: Host actions complete when execution settles, browser actions wait for the page acknowledgment with a timeout, skipped or mismatched hooks complete immediately, and a composite completes when its concurrent children have all completed or its sequential children have been walked.
+- Each enabled preset or composite is an independent root plan; root plans run concurrently. Duplicate hooks are removed only inside one root plan, so the same hook can run once in each independent enabled root.
+- Enabling a composite activates its members' hooks. Turning off a member's own switch does not stop it while an enabled composite still references it.
+- Deleting a preset or composite that another composite references requires explicit removal from those composites; deleting a composite does not delete its members.
+- **Export** writes a JSON document. Sensitive parameters (webhook URL, authorization value, and any action parameter marked sensitive) are omitted. A composite export recursively embeds nested members, modes, and `stopOnError`.
 - **Import** validates the whole document, allocates fresh identifiers, starts every imported preset disabled, drops stored approvals, and never trusts shell commands from the file.
 
 ## Configuration storage
@@ -114,7 +117,7 @@ Sensitive values such as webhook URLs and authorization headers are kept in this
 
 ```text
 DSH lifecycle events ─► Event Adapter ─► Event Engine (observer)
-                                             │  active hooks, dedupe
+                                             │  root plans, ordered composites, completion
                                              ▼
                      Condition ─► Action Registry ─► Action Executor (concurrency, timeout, isolation)
                                              │                    │
@@ -129,19 +132,20 @@ The management UI talks to the Host through four authenticated same-origin route
 ## Tests
 
 ```sh
+bash scripts/check.sh   # same suite from any working directory
 npm test
 # or, with any Node.js >= 22:
 node --test test/*.test.mjs
 ```
 
-The suite covers the condition language, built-in presets, parameter validation, fork/composite/import/export behavior, duplicate suppression, concurrent and timed-out actions, error isolation, shell approval, the DSH event adapter, the HTTP routes, and a client-bundle smoke test.
+The suite covers the condition language, built-in presets, parameter validation, fork/composite/import/export behavior, concurrent and sequential composition, per-root-plan duplicate suppression, browser acknowledgment, timed-out actions, error isolation, shell approval, the DSH event adapter, the HTTP routes, and a client-bundle smoke test.
 
 ## Known limitations
 
 - Browser notifications and sounds require an open DSH page. If no page is open, queued browser actions are not replayed to a later page. Desktop notifications require the DSH Desktop app. In Settings, a preset or composite that uses browser notifications shows **Not configured** until the browser grants notification permission; enabling it from the switch asks for permission first.
 - Browser notification permission and audio playback follow browser policy; a user gesture may be required.
 - Conditions have no parentheses, arithmetic, or nested groups.
-- Composites are one level deep; hooks run independently and have no ordering or branch dependencies.
+- Composites support concurrent and sequential modes with nested members, but there are no conditional branches, retries, loops, or data flow between steps.
 - No execution history panel. A real browser-action failure appears as a page-level notice in Settings while it is open and is logged by the Host; test results are shown in the test dialog.
 - Shell commands run through the system shell with the Host user's permissions. There is no script sandbox.
 - Webhook and shell actions send data to destinations the user configures; the plugin does not moderate those destinations.

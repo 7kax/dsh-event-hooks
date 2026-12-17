@@ -103,6 +103,7 @@ Contract details:
 - Invalid types, enum values, ranges, or custom validation errors are rejected when saving configuration.
 - The Host supplies `params` with defaults filled and validated.
 - `execute` must honor `context.signal` or rely on the engine's timeout race. Return `{ message }` or nothing; throw to report a failure. Do not include secrets in error messages.
+- An action's completion is its `execute` promise settling (success, failure, or timeout). Browser-side actions complete when the page acknowledges the queued item; the queue applies an acknowledgment timeout and skips when no page is open. Composite ordering is expressed by composite presets (`mode` and member order), not by action implementations.
 - An action marked `clientSide: true` is not executed by the Host. Define `clientPayload(params, event)` on its definition to return the object sent to the browser; the engine queues that object without knowing its concrete type. The built-in browser client executes only `browser-notification` and `sound` payloads, so add `clientSide` actions only when your plugin also supplies a browser implementation or uses one of those two types.
 - New actions automatically appear in the custom preset editor and in the test dialog because the UI renders from the schema returned by `state`.
 

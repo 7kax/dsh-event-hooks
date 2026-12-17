@@ -77,14 +77,20 @@ Use the `type` or `color` field in an external service to drive a light, desktop
 
 **Edit** lets you change the name and description, select one or more events per hook, edit the condition, choose an action type, edit its generated parameter fields, and add or remove hooks.
 
+Forking a composite copies its entire composition tree (nested composites, modes, order, and leaf presets) into disabled, independent copies.
+
 ## Composites
 
 1. Click **New composite**.
-2. Enter a name and description and select built-in or custom presets (not another composite).
+2. Enter a name and description, choose **Concurrent** or **Sequential**, select members (built-in, custom, or other composites), and order them with the up/down buttons.
 3. A new composite is disabled; turn its switch on to activate every member's hooks.
-4. Use **Show members** on the row to inspect members and their statuses; **Edit** adds or removes members.
+4. Use **Show members** on the row to inspect the nested member tree and statuses; **Edit** changes the mode, order, `Stop after a failed step`, and members. Reference cycles are rejected.
 
-A hook referenced by an independent switch and by one or more composites still runs at most once per event. Deleting a composite keeps its members. Deleting a referenced preset requires confirming its removal from those composites.
+- **Concurrent** starts every matching member at once. **Sequential** waits for each member to finish before starting the next.
+- A member finishes when all its matching hooks settle (success, failure, or timeout). Host actions complete when execution settles; browser actions wait for page acknowledgment with a timeout, and are skipped when no DSH page is open. A hook that does not match the event or condition completes immediately.
+- Sequential composites continue after a failed or timed-out step by default. Enable **Stop after a failed step** to stop the remaining steps.
+- Each enabled preset or composite is an independent root plan; root plans run concurrently. Duplicate hooks are removed only inside one root plan, so the same hook may run once in each independent enabled root.
+- Deleting a composite keeps its members. Deleting a referenced preset or composite requires confirming its removal from the referencing composites.
 
 ## Conditions
 
@@ -121,7 +127,7 @@ Useful event fields:
 
 ## Import and export
 
-- **Export** downloads a JSON document. Sensitive parameters are omitted. Composite exports embed their member definitions.
+- **Export** downloads a JSON document. Sensitive parameters are omitted. Composite exports recursively embed nested members, modes, order, and `stopOnError`.
 - **Import** validates the whole document, assigns fresh identifiers, starts every imported preset disabled, and does not restore shell approvals.
 - A preset with shell actions must have each command approved again after import.
 
@@ -135,6 +141,7 @@ Click **Test** on a preset row or in a configuration/editor panel:
 - Host actions return success, failure, or timeout immediately;
 - browser notifications/sounds run in the current page when the test runs;
 - shell actions require explicit confirmation.
+- for a sequential composite, an unconfirmed shell step stops the later steps until you confirm; browser steps are returned to the test UI immediately (normal dispatch waits for the page acknowledgment).
 
 ## Completion versus waiting for input
 

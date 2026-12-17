@@ -20,9 +20,9 @@
                                        ▼
                         ┌──────────────────────────────┐
                         │ EventHooksEngine             │
-                        │  - PresetManager.matchHooks  │
-                        │  - dedupe by owner + hook id │
-                        │  - concurrent execution      │
+                        │  - PresetManager plans       │
+                        │  - nested concurrent/ordered │
+                        │  - per-root-plan dedupe      │
                         └───────┬───────────────┬──────┘
                                 │               │
                      Action Registry       Browser queue
@@ -91,6 +91,8 @@ The persisted document (`$DSH_HOME/event-hooks/config.json`) holds user-owned st
       "description": "",
       "icon": "🧩",
       "enabled": true,
+      "mode": "sequential",
+      "stopOnError": false,
       "members": ["builtin.phone", "preset_…"]
     }
   ]
@@ -111,7 +113,7 @@ For a built-in or custom preset:
 4. `valid = no errors`; `configured = no missing/approval/member-unconfigured errors`.
 5. Effective enablement sources:
    - the preset's own switch, when it is valid; and
-   - every enabled, valid composite whose members include the preset.
+   - every enabled, valid root composite that reaches it through the composition tree.
 6. `effective = valid && at least one enable source`.
 
 Displayed status:
@@ -124,24 +126,24 @@ Displayed status:
 | Valid, effective, only via composite | Active via composite |
 | Otherwise | Disabled |
 
-A composite is valid only when it has at least one member, every member exists, is not a composite, and each member is configured and valid. Composite validity is checked before it can be enabled.
+A composite is valid only when it has at least one member, every member exists, the reference graph is acyclic, and each member is configured and valid. Members may be built-in, custom, or other composite presets. Composite validity is checked before it can be enabled. The enabled root composite that reaches a member is what `enabledBy` records as a composite source.
 
 The UI renders both the independent switch and the composite sources. Turning off the independent switch of a preset that is still referenced by an enabled composite changes its status to **Active via composite** rather than stopping it.
 
 Browser notification permission is a browser-side fact the Host cannot observe. The merged state therefore projects aggregated `clientActionTypes` for each preset and composite. The Settings page uses those to overlay the displayed status: while a preset or composite that uses `browser-notification` lacks granted permission, it shows **Not configured** with a permission note and an inline **Allow notifications** action, and enabling it from the switch requests permission first. The Host status remains the authority for configuration and enablement.
 
-## 6. Dispatch and deduplication
+## 6. Dispatch, composition, and deduplication
 
-`PresetManager.matchHooks(eventType, event)` iterates:
+`PresetManager.plansForEvent(eventType, event)` builds one execution plan for every enabled, valid preset or composite (a root plan). A plan node is either:
 
-- effective non-composite presets, using their own hooks; and
-- effective composites, using each member's hooks.
+- a **preset** node, whose matching hooks run concurrently; or
+- a **composite** node. `mode: concurrent` runs its child plans concurrently; `mode: sequential` awaits each child plan before starting the next. `stopOnError` stops a sequential composite after a child that did not succeed.
 
-Hook identity is `owner preset id + ':' + hook id`. A `Set` removes duplicates from overlapping composites and from a preset enabled both independently and through a composite. Conditions are evaluated only against the unified event. Hooks with validation errors are skipped.
+Leaf hooks are filtered by their event and condition, and duplicate leaf hooks (owner preset id + hook id) are removed inside one root plan. Conditions are evaluated only against the unified event; hooks with validation errors are skipped (manual tests ignore approval errors). Different root plans are independent: a hook shared by two enabled roots runs once in each. Composite references are validated as an acyclic graph.
 
 `EventHooksEngine.emit()` completes the event (ID/time), calls `dispatch()` without awaiting it in the DSH event listener, and tracks the pending promise so `whenIdle()` can be used by tests and shutdown.
 
-`dispatch()` runs every matched action through `Promise.allSettled`. Each result includes the owning preset, hook, action type, status, message, and duration. A listener/action failure never rejects the dispatch result or reaches the agent loop.
+`dispatch()` runs root plans through `Promise.allSettled`; a failure in one root or action never rejects the dispatch result or reaches the agent loop. Each result includes the owning preset, hook, action type, status, message, duration, and root preset id. A sequential plan completes when its last child plan settles; a concurrent plan completes when all child plans settle. A skipped or non-matching hook completes immediately.
 
 ## 7. Action execution
 
@@ -158,10 +160,10 @@ Webhook default timeout is 15 s. Shell uses the configured `timeoutMs` (default 
 
 Client-side actions are not executed in the Host. The action definition owns the payload transformation through `clientPayload(params, event)` (for example interpolating a notification body), so the dispatcher does not hardcode browser action types. The engine then:
 
-- in normal dispatch, pushes it into the in-memory `BrowserActionQueue`;
+- in normal dispatch, queues it only while a browser page has polled recently, then waits for the page's acknowledgment with a timeout (no open page means the action is skipped);
 - in tests, returns it as a `client` result for the UI to run immediately.
 
-The client worker polls `/api/event-hooks/queue` (seeding the cursor on first poll), executes notifications/sounds, and reports failures to `/api/event-hooks/queue-result`, where the Host logs a short message. The queue keeps the most recent 200 actions. A poll claims the returned items on the Host, so several open pages or tabs do not execute the same browser action twice. The queue is deliberately not persisted and not replayed: browser actions only make sense while a page is open, and a later page starts at the current cursor rather than replaying stale notifications.
+The client worker polls `/api/event-hooks/queue` (seeding the cursor on first poll), executes notifications/sounds, and reports every result to `/api/event-hooks/queue-result`; the Host resolves the matching pending action with `ok`, `code`, and `message`, and logs failures. The queue keeps the most recent 200 actions. A poll claims the returned items on the Host, so several open pages or tabs do not execute the same browser action twice. The queue is deliberately not persisted and not replayed: browser actions only make sense while a page is open, and a later page starts at the current cursor rather than replaying stale notifications.
 
 ## 8. DSH event adapter
 
@@ -218,14 +220,14 @@ Business failures use HTTP 200 with `{ok:false, error:{code, message, details}}`
 - **Shell**: arguments come only from saved, user-approved configuration. The approval is a SHA-256 hash of the exact command string. Changing the command (parameter update, custom edit, import) removes the approval. The engine re-checks the hash at execution time. Tests of shell actions require an explicit confirmation flag from the UI.
 - **Sensitive parameters**: action parameters can declare `sensitive: true`. Such values are omitted from exports and fork copies; import never restores an approval even for a known command. Normal logs never print URLs, authorization values, or command output beyond a short error tail.
 - **Event payload**: the adapter exposes turn/tool/session metadata and safe error codes. It does not include prompts, assistant text, raw tool arguments, or raw error text. Webhook defaults to sending only this unified event.
-- **Import**: validates the whole document before committing; assigns fresh IDs to every imported preset and hook; starts everything disabled; composites must reference members present in the same file; composites cannot nest.
+- **Import**: validates the whole document before committing; assigns fresh IDs to every imported preset and hook; starts everything disabled; composites must reference members present in the same file and the imported composition graph must be acyclic.
 - **UI**: runs only inside DSH's authenticated page. The exposed routes require the same Connection cookie/fence as other DSH routes. The plugin does not add its own HTML page, iframe, or DOM outside the Settings module.
 
 ## 12. Extensibility and patterns
 
 | Pattern / principle | Where |
 |---|---|
-| Observer | `EventHooksEngine.dispatch` and `PresetManager.matchHooks` |
+| Observer | `EventHooksEngine.dispatch` and `PresetManager.plansForEvent` |
 | Command | Action definitions encapsulate arbitrary operations behind one registry contract |
 | Prototype | `fork()` copies hooks into a new independent preset |
 | Composite | Composite descriptors uniformly activate member hooks |

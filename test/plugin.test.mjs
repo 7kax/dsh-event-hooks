@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../index.js'
 
+const tick = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
 function harness(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-event-hooks-plugin-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
@@ -76,12 +78,12 @@ test('Host entry wires DSH turn events to the browser action queue and the state
   const { handlers, routes, provided } = harness(t)
   const presets = provided.value.presets
   presets.toggle('builtin.browser-notification', true)
+  provided.value.engine.queue.markPoll()
 
   const session = { id: 's1', header: { cwd: 'C:\\work\\demo' } }
   const started = Date.now()
   handlers.get('session/event')(session, { type: 'turn/start', time: started, data: { turn: 1 } })
   handlers.get('session/event')(session, { type: 'turn/end', time: started + 5000, data: { turn: 1, reason: { kind: 'completed' } } })
-  await provided.value.engine.whenIdle()
 
   const stateRoute = routes.find(route => route.path.endsWith('/state'))
   const stateResponse = await stateRoute.fetch(new Request('http://localhost/api/event-hooks/state'))
@@ -92,12 +94,27 @@ test('Host entry wires DSH turn events to the browser action queue and the state
   assert.ok(state.events.some(event => event.type === 'task.completed'))
 
   const queueRoute = routes.find(route => route.path.endsWith('/queue'))
-  const queueResponse = await queueRoute.fetch(new Request('http://localhost/api/event-hooks/queue?after=0'))
-  const queue = await queueResponse.json()
+  let queue
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const queueResponse = await queueRoute.fetch(new Request('http://localhost/api/event-hooks/queue?after=0'))
+    queue = await queueResponse.json()
+    if (queue.items.length > 0) break
+    await tick(5)
+  }
   assert.equal(queue.ok, true)
   assert.equal(queue.items.length, 1)
   assert.equal(queue.items[0].action.type, 'browser-notification')
   assert.ok(queue.items[0].action.params.body.includes('demo'))
+  const resultRoute = routes.find(route => route.path.endsWith('/queue-result'))
+  const resultResponse = await resultRoute.fetch(new Request('http://localhost/api/event-hooks/queue-result', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      results: [{ seq: queue.items[0].seq, ok: true, code: 'shown', message: 'Browser notification shown' }],
+    }),
+  }))
+  assert.equal(resultResponse.status, 200)
+  await provided.value.engine.whenIdle()
 
   const opRoute = routes.find(route => route.path.endsWith('/op'))
   const opResponse = await opRoute.fetch(new Request('http://localhost/api/event-hooks/op', {

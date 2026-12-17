@@ -11,12 +11,12 @@ import { PresetManager, EventHooksError } from '../src/presets.js'
 import { BrowserActionQueue, EventHooksEngine, createEventAdapter } from '../src/engine.js'
 import { createServer as createPluginServer } from '../src/server.js'
 
-function setup(t) {
+function setup(t, { queueOptions } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-event-hooks-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   const actions = createActionRegistry()
   const presets = new PresetManager({ actions, filePath: join(dir, 'config.json'), log: quietLog() })
-  const queue = new BrowserActionQueue()
+  const queue = new BrowserActionQueue(queueOptions)
   const engine = new EventHooksEngine({ presets, actions, queue, workspace: dir, log: quietLog() })
   return { dir, actions, presets, queue, engine }
 }
@@ -26,6 +26,14 @@ function quietLog() {
 }
 
 const tick = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
+async function waitUntil(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for condition')
+    await tick(5)
+  }
+}
 
 test('condition language: comparisons, logic, strings, and safety', () => {
   assert.equal(conditionMatches('duration_ms > 60000', { duration_ms: 61000 }), true)
@@ -90,7 +98,36 @@ test('fork copies hooks without secrets and does not inherit later source edits'
   assert.ok(copied.hooks.some(hook => hook.action.type === 'webhook'))
 })
 
-test('composites activate members and overlapping references never duplicate a hook', (t) => {
+test('forking a nested composite copies its tree', (t) => {
+  const { presets } = setup(t)
+  const inner = presets.createComposite({ name: 'Inner', mode: 'sequential', stopOnError: true, members: ['builtin.sound'] })
+  const outer = presets.createComposite({
+    name: 'Outer', mode: 'sequential', members: [inner.id, 'builtin.browser-notification'],
+  })
+  const before = presets.listPresets().length
+  const forked = presets.fork(outer.id, 'Outer copy')
+  const list = presets.listPresets()
+  assert.ok(list.length > before)
+  const root = list.find(item => item.id === forked.id)
+  assert.equal(root.kind, 'composite')
+  assert.equal(root.name, 'Outer copy')
+  assert.equal(root.mode, 'sequential')
+  assert.equal(root.enabled, false)
+  assert.equal(root.members.length, 2)
+  assert.equal(root.members[0].kind, 'composite')
+  assert.notEqual(root.members[0].id, inner.id)
+  const copiedInner = list.find(item => item.id === root.members[0].id)
+  assert.equal(copiedInner.mode, 'sequential')
+  assert.equal(copiedInner.stopOnError, true)
+  const copiedLeaf = list.find(item => item.id === root.members[1].id)
+  assert.equal(copiedLeaf.kind, 'custom')
+  assert.equal(copiedLeaf.sourcePresetId, 'builtin.browser-notification')
+  assert.equal(copiedLeaf.enabled, false)
+  const original = list.find(item => item.id === outer.id)
+  assert.equal(original.members[0].id, inner.id)
+})
+
+test('composites activate members and root plans execute independently', (t) => {
   const { presets } = setup(t)
   const compositeA = presets.createComposite({
     name: 'Remote', members: ['builtin.browser-notification', 'builtin.sound'],
@@ -98,8 +135,9 @@ test('composites activate members and overlapping references never duplicate a h
   const compositeB = presets.createComposite({ name: 'Focus', members: ['builtin.sound'] })
   presets.toggle(compositeA.id, true)
   presets.toggle(compositeB.id, true)
-  assert.equal(presets.matchHooks('task.completed', { duration_ms: 10 }).length, 2)
-  assert.equal(presets.matchHooks('user.input_required', { duration_ms: 10 }).length, 2)
+  // Remote contributes two hooks; Focus independently contributes sound again.
+  assert.equal(presets.matchHooks('task.completed', { duration_ms: 10 }).length, 3)
+  assert.equal(presets.matchHooks('user.input_required', { duration_ms: 10 }).length, 3)
   const sound = presets.listPresets().find(item => item.id === 'builtin.sound')
   assert.equal(sound.status, 'composite')
   assert.deepEqual(
@@ -108,10 +146,95 @@ test('composites activate members and overlapping references never duplicate a h
   )
   presets.toggle('builtin.sound', true)
   assert.equal(presets.listPresets().find(item => item.id === 'builtin.sound').status, 'enabled')
-  assert.equal(presets.matchHooks('task.completed', { duration_ms: 10 }).length, 2)
+  assert.equal(presets.matchHooks('task.completed', { duration_ms: 10 }).length, 4)
   // Toggling the independent switch keeps the composite source active.
   presets.toggle('builtin.sound', false)
   assert.equal(presets.listPresets().find(item => item.id === 'builtin.sound').status, 'composite')
+})
+
+test('nested composites dedupe duplicate hooks inside one root plan', (t) => {
+  const { presets } = setup(t)
+  const inner = presets.createComposite({ name: 'Inner', members: ['builtin.sound'] })
+  const outer = presets.createComposite({ name: 'Outer', members: [inner.id, 'builtin.sound'] })
+  presets.toggle(outer.id, true)
+  assert.equal(presets.matchHooks('task.completed', { duration_ms: 10 }).length, 1)
+  assert.equal(presets.listPresets().find(item => item.id === inner.id).status, 'composite')
+  assert.equal(presets.listPresets().find(item => item.id === 'builtin.sound').status, 'composite')
+})
+
+test('composite modes order members and stopOnError stops the remaining steps', async (t) => {
+  const { actions, presets, engine } = setup(t)
+  const order = []
+  actions.register({
+    type: 'test.step',
+    params: [{ key: 'tag', type: 'string', default: 'x' }],
+    async execute(params) {
+      order.push('start:' + params.tag)
+      await tick(10)
+      if (params.tag === 'fail') throw new Error('failed')
+      order.push('end:' + params.tag)
+      return { message: 'done' }
+    },
+  })
+  const a = presets.saveCustom({
+    name: 'Step A',
+    hooks: [{ events: ['task.completed'], action: { type: 'test.step', params: { tag: 'a' } } }],
+  })
+  const b = presets.saveCustom({
+    name: 'Step B',
+    hooks: [{ events: ['task.completed'], action: { type: 'test.step', params: { tag: 'b' } } }],
+  })
+  const sequential = presets.createComposite({ name: 'Sequential', mode: 'sequential', members: [a.id, b.id] })
+  presets.toggle(sequential.id, true)
+  const results = await engine.dispatch({ id: 'seq', type: 'task.completed', time: Date.now() })
+  assert.deepEqual(order, ['start:a', 'end:a', 'start:b', 'end:b'])
+  assert.deepEqual(results.map(result => result.status), ['success', 'success'])
+
+  order.length = 0
+  const failing = presets.saveCustom({
+    name: 'Failing step',
+    hooks: [{ events: ['task.completed'], action: { type: 'test.step', params: { tag: 'fail' } } }],
+  })
+  const concurrent = presets.createComposite({ name: 'Concurrent', mode: 'concurrent', members: [a.id, b.id] })
+  presets.toggle(sequential.id, false)
+  presets.toggle(concurrent.id, true)
+  await engine.dispatch({ id: 'concurrent', type: 'task.completed', time: Date.now() })
+  const firstEnd = Math.min(order.indexOf('end:a'), order.indexOf('end:b'))
+  const lastStart = Math.max(order.indexOf('start:a'), order.indexOf('start:b'))
+  assert.ok(lastStart >= 0 && firstEnd > lastStart)
+
+  order.length = 0
+  presets.toggle(concurrent.id, false)
+  const stopping = presets.createComposite({
+    name: 'Stop on error',
+    mode: 'sequential',
+    stopOnError: true,
+    members: [failing.id, b.id],
+  })
+  presets.toggle(stopping.id, true)
+  const failed = await engine.dispatch({ id: 'stop', type: 'task.completed', time: Date.now() })
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].status, 'error')
+  assert.deepEqual(order, ['start:fail'])
+})
+
+test('composite reference cycles are rejected', (t) => {
+  const { presets } = setup(t)
+  const first = presets.createComposite({ name: 'First', members: ['builtin.sound'] })
+  const second = presets.createComposite({ name: 'Second', members: [first.id] })
+  assert.throws(
+    () => presets.updateComposite(first.id, { members: [second.id] }),
+    (error) => error.code === 'invalid' && /cycle/i.test(error.message),
+  )
+  assert.throws(
+    () => presets.importPayload({
+      presets: [
+        { exportId: 'cycle-a', kind: 'composite', name: 'Cycle A', members: ['cycle-b'] },
+        { exportId: 'cycle-b', kind: 'composite', name: 'Cycle B', members: ['cycle-a'] },
+      ],
+    }),
+    (error) => error.code === 'invalid' && /cycle/i.test(error.message),
+  )
 })
 
 test('deleting a referenced preset requires explicit reference removal', (t) => {
@@ -205,19 +328,156 @@ test('actions that ignore the abort signal still time out', async (t) => {
   assert.equal(results[0].status, 'timeout')
 })
 
-test('browser actions are queued with interpolated content', async (t) => {
+test('browser actions wait for a browser acknowledgment', async (t) => {
   const { presets, queue, engine } = setup(t)
   presets.toggle('builtin.browser-notification', true)
-  const results = await engine.dispatch({
+  queue.markPoll()
+  const pending = engine.dispatch({
     id: 'e4', type: 'task.completed', time: Date.now(), sessionId: 's1', project: 'demo', duration_ms: 1000,
   })
-  assert.equal(results[0].status, 'queued')
+  await waitUntil(() => queue.since(0).length === 1)
   const items = queue.since(0)
   assert.equal(items.length, 1)
   assert.equal(items[0].action.type, 'browser-notification')
   assert.equal(items[0].action.params.title, 'Agent status')
   assert.ok(items[0].action.params.body.includes('task.completed'))
   assert.ok(items[0].action.params.body.includes('demo'))
+  queue.resolveResults([{ seq: items[0].seq, ok: true, code: 'shown', message: 'Browser notification shown' }])
+  const results = await pending
+  assert.equal(results[0].status, 'success')
+  assert.equal(results[0].code, 'shown')
+
+  const failedPending = engine.dispatch({
+    id: 'e4b', type: 'task.completed', time: Date.now(), sessionId: 's1', project: 'demo', duration_ms: 1000,
+  })
+  await waitUntil(() => queue.since(0).length === 2)
+  queue.resolveResults([{ seq: queue.since(0)[1].seq, ok: false, code: 'permission', message: 'blocked' }])
+  const failedResults = await failedPending
+  assert.equal(failedResults[0].status, 'error')
+  assert.equal(failedResults[0].code, 'permission')
+})
+
+test('browser actions are skipped without a page and time out without an acknowledgment', async (t) => {
+  const noPage = setup(t)
+  noPage.presets.toggle('builtin.browser-notification', true)
+  const skipped = await noPage.engine.dispatch({ id: 'e4c', type: 'task.completed', time: Date.now() })
+  assert.equal(skipped[0].status, 'skipped')
+  assert.equal(skipped[0].code, 'no-browser')
+  assert.equal(noPage.queue.since(0).length, 0)
+
+  const timeout = setup(t, { queueOptions: { ackTimeoutMs: 30 } })
+  timeout.presets.toggle('builtin.browser-notification', true)
+  timeout.queue.markPoll()
+  const timedOut = await timeout.engine.dispatch({ id: 'e4d', type: 'task.completed', time: Date.now() })
+  assert.equal(timedOut[0].status, 'timeout')
+})
+
+test('a sequential composite waits for a shell step before queueing a browser notification', async (t) => {
+  const { presets, queue, engine } = setup(t)
+  const shell = presets.saveCustom({
+    name: 'Shell step',
+    hooks: [{
+      id: 'h_shell',
+      events: ['task.completed'],
+      condition: '',
+      action: { type: 'shell', params: { command: 'echo step-ok', cwd: 'workspace', timeoutMs: 10000 } },
+    }],
+  })
+  presets.approveShell(shell.id, true)
+  const notify = presets.saveCustom({
+    name: 'Notify step',
+    hooks: [{
+      id: 'h_notify',
+      events: ['task.completed'],
+      condition: '',
+      action: { type: 'browser-notification', params: { title: 'Done' } },
+    }],
+  })
+  const composite = presets.createComposite({
+    name: 'Shell then notify', mode: 'sequential', members: [shell.id, notify.id],
+  })
+  presets.toggle(composite.id, true)
+  queue.markPoll()
+  const pending = engine.dispatch({
+    id: 'seq-browser', type: 'task.completed', time: Date.now(), project: 'demo',
+  })
+  await waitUntil(() => queue.since(0).length === 1)
+  const item = queue.since(0)[0]
+  assert.equal(item.action.type, 'browser-notification')
+  queue.resolveResults([{ seq: item.seq, ok: true, code: 'shown', message: 'shown' }])
+  const results = await pending
+  assert.deepEqual(results.map(result => result.actionType), ['shell', 'browser-notification'])
+  assert.deepEqual(results.map(result => result.status), ['success', 'success'])
+})
+
+test('a sequential composite continues to a browser notification after a failed step', async (t) => {
+  const { presets, queue, engine } = setup(t)
+  const shell = presets.saveCustom({
+    name: 'Failing shell step',
+    hooks: [{
+      id: 'h_failing_shell',
+      events: ['task.completed'],
+      condition: '',
+      action: {
+        type: 'shell',
+        params: { command: 'node -e "process.exit(1)"', cwd: 'workspace', timeoutMs: 10000 },
+      },
+    }],
+  })
+  presets.approveShell(shell.id, true)
+  const notify = presets.saveCustom({
+    name: 'Notify after failure',
+    hooks: [{
+      id: 'h_notify_after_failure',
+      events: ['task.completed'],
+      condition: '',
+      action: { type: 'browser-notification', params: { title: 'Finished' } },
+    }],
+  })
+  const composite = presets.createComposite({
+    name: 'Fail then notify', mode: 'sequential', members: [shell.id, notify.id],
+  })
+  presets.toggle(composite.id, true)
+  queue.markPoll()
+  const pending = engine.dispatch({
+    id: 'seq-fail-browser', type: 'task.completed', time: Date.now(), project: 'demo',
+  })
+  await waitUntil(() => queue.since(0).length === 1)
+  const item = queue.since(0)[0]
+  assert.equal(item.action.type, 'browser-notification')
+  queue.resolveResults([{ seq: item.seq, ok: true, code: 'shown', message: 'shown' }])
+  const results = await pending
+  assert.deepEqual(results.map(result => result.status), ['error', 'success'])
+})
+
+test('manual tests follow composite order and stop at an unconfirmed shell step', async (t) => {
+  const { presets, engine } = setup(t)
+  const shell = presets.saveCustom({
+    name: 'Shell step',
+    hooks: [{
+      id: 'h_test_shell',
+      events: ['task.completed'],
+      condition: '',
+      action: { type: 'shell', params: { command: 'echo test-ok', cwd: 'workspace', timeoutMs: 10000 } },
+    }],
+  })
+  const notify = presets.saveCustom({
+    name: 'Notify step',
+    hooks: [{
+      id: 'h_test_notify',
+      events: ['task.completed'],
+      condition: '',
+      action: { type: 'browser-notification', params: { title: 'Done' } },
+    }],
+  })
+  const composite = presets.createComposite({
+    name: 'Test chain', mode: 'sequential', members: [shell.id, notify.id],
+  })
+  const stopped = await engine.testTarget({ presetId: composite.id, eventType: 'task.completed', confirmShell: false })
+  assert.deepEqual(stopped.results.map(result => result.status), ['skipped'])
+  const tested = await engine.testTarget({ presetId: composite.id, eventType: 'task.completed', confirmShell: true })
+  assert.deepEqual(tested.results.map(result => result.actionType), ['shell', 'browser-notification'])
+  assert.deepEqual(tested.results.map(result => result.status), ['success', 'client'])
 })
 
 test('shell actions require approval and lose approval when the command changes', (t) => {
@@ -269,6 +529,26 @@ test('composite export embeds member definitions and imports independently', (t)
   assert.equal(imported.status, 'disabled')
   assert.equal(imported.members.length, 2)
   assert.ok(imported.members.every(member => !['builtin.sound', 'builtin.browser-notification'].includes(member.id)))
+})
+
+test('nested composite export and import preserve mode and structure', (t) => {
+  const { presets } = setup(t)
+  const inner = presets.createComposite({ name: 'Inner', mode: 'sequential', stopOnError: true, members: ['builtin.sound'] })
+  const outer = presets.createComposite({
+    name: 'Outer', mode: 'sequential', members: [inner.id, 'builtin.browser-notification'],
+  })
+  const document = presets.exportPreset(outer.id)
+  assert.equal(document.presets.filter(item => item.kind === 'composite').length, 2)
+  assert.equal(document.presets.length, 4)
+  const result = presets.importPayload(document)
+  const list = presets.listPresets()
+  const importedOuter = list.find(item => item.id === result.imported.find(entry => entry.kind === 'composite' && entry.name === 'Outer').id)
+  assert.equal(importedOuter.mode, 'sequential')
+  assert.equal(importedOuter.members.length, 2)
+  assert.equal(importedOuter.members[0].kind, 'composite')
+  const importedInner = list.find(item => item.id === importedOuter.members[0].id)
+  assert.equal(importedInner.mode, 'sequential')
+  assert.equal(importedInner.stopOnError, true)
 })
 
 test('webhook action sends the event JSON to a local HTTP endpoint', async (t) => {
@@ -408,8 +688,8 @@ test('management routes toggle, test, and queue through the server object', asyn
   })
   assert.equal(mockTest.body.results.length, 1)
   assert.equal(mockTest.body.results[0].status, 'client')
-  await engine.dispatch({ id: 'e7', type: 'task.completed', time: Date.now() })
   queue.push({ eventId: 'e7', action: { type: 'sound', params: { sound: 'beep', volume: 0.5 } } })
+  queue.push({ eventId: 'e8', action: { type: 'browser-notification', params: { title: 'Done' } } })
   const polled = await call(server.queueRoute, { method: 'GET' })
   assert.equal(polled.body.ok, true)
   const after = await call({
@@ -420,6 +700,20 @@ test('management routes toggle, test, and queue through the server object', asyn
   // A second page polling the same range must not repeat browser actions.
   const secondPoll = await server.queueRoute.fetch(new Request(`http://localhost${server.queueRoute.path}?after=0`))
   assert.equal((await secondPoll.json()).items.length, 0)
+  const createdComposite = await call(server.opRoute, {
+    method: 'POST',
+    body: JSON.stringify({
+      op: 'createComposite',
+      name: 'Mode test',
+      members: ['builtin.sound', 'builtin.browser-notification'],
+      mode: 'sequential',
+      stopOnError: true,
+    }),
+  })
+  assert.equal(createdComposite.body.ok, true)
+  const compositeState = createdComposite.body.state.presets.find(item => item.id === createdComposite.body.presetId)
+  assert.equal(compositeState.mode, 'sequential')
+  assert.equal(compositeState.stopOnError, true)
   const unknown = await call(server.opRoute, { method: 'POST', body: JSON.stringify({ op: 'nope' }) })
   assert.equal(unknown.body.ok, false)
   assert.equal(unknown.body.error.code, 'bad-request')

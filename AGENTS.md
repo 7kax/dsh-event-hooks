@@ -65,7 +65,12 @@ browser code on the DSH-provided React/Cordis services.
 
 - **Dispatcher is action-agnostic.** `src/engine.js` must not know concrete
   action types. Host actions execute through the registry; browser actions are
-  queued through each definition's `clientPayload`.
+  queued through each definition's `clientPayload`. Host actions complete when
+  `execute` settles; browser actions wait for the page acknowledgment in
+  `BrowserActionQueue` with a timeout. Composite plans (`mode` concurrent or
+  sequential, nested members, `stopOnError`) are built by
+  `PresetManager.plansForEvent`; each enabled root plan removes duplicate leaf
+  hooks only within itself.
 - **Never block or break DSH.** Emit/dispatch is non-blocking, actions run with
   `Promise.allSettled` plus timeout and abort isolation, and waterfall listeners
   (`tools/pre-execute`, `user-questions/request`, `approval/request`) must always
@@ -93,8 +98,10 @@ browser code on the DSH-provided React/Cordis services.
   (`sensitive: true`, webhook URLs, authorization values) are omitted from
   exports and forks. Import validates the whole document, allocates fresh ids,
   starts presets disabled, and drops approvals. Do not weaken these rules.
-- **Composites and dedupe.** Overlapping composites and independently enabled
-  presets must still run a hook once per event (dedupe key is owner + hook id).
+- **Composites and dedupe.** Each enabled preset or composite is an independent
+  root plan; different root plans may run the same hook once each. Within one
+  root plan, dedupe by owner preset id + hook id. Composite references must be
+  acyclic.
 - **Status model.** `valid`/`configured`/effective enablement/status are
   computed in `PresetManager`; the UI and HTTP API consume the same merged state.
   Do not create a second configuration model.

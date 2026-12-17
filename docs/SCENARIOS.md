@@ -47,7 +47,7 @@ Create separate composites:
 - **Development** — `Browser notification`, `Auto code check`.
 - **Quiet** — a fork of **Browser notification** with no sound presets.
 
-Several composites can be enabled at once; duplicate hooks are still dispatched once per event. Turning off an individual preset while its composite is enabled shows **Active via composite** rather than silently stopping it.
+Several composites can be enabled at once; each is an independent root plan, so a hook shared by two enabled composites runs once in each. Turning off an individual preset while its composite is enabled shows **Active via composite** rather than silently stopping it.
 
 ## 5. Fork and extend a built-in
 
@@ -80,9 +80,9 @@ Imported presets are disabled by default, sensitive parameters are absent (the i
 | AC-08 Browser notification preset | `builtin.browser-notification` | preset and queue tests |
 | AC-09 Fork and edit in UI | `fork` + `EditModal` | fork test |
 | AC-10 Fork is independent | hooks deep-copied; source changes not inherited | fork test |
-| AC-11 Create, edit, enable/disable composites | composite ops and UI | composite tests |
-| AC-12 Expand/collapse members | `PresetRow` member disclosure | source review |
-| AC-13 Overlapping references run once | owner+hook dedupe in `matchHooks` | composite dedupe test |
+| AC-11 Create, edit, enable/disable composites | composite ops, modes, ordering, nested members, and UI | composite tests; mode/cycle tests |
+| AC-12 Expand/collapse members | `PresetRow` nested member disclosure | source review |
+| AC-13 Duplicate hooks within one root plan run once | owner+hook dedupe inside `PresetManager.buildPlan`; independent enabled roots run separately | nested composite dedupe test |
 | AC-14 Real effective status shown | computed status + `enabledBy` | composite status test |
 | AC-15 Import/export/persistence | store + import/export + atomic save | export/import tests |
 | AC-16 New action without dispatcher change | action registry service | custom action test |
@@ -90,3 +90,4 @@ Imported presets are disabled by default, sensitive parameters are absent (the i
 | AC-18 Manual tests | Test modal with adjustable mock fields + engine `testTarget` | management route test and mock-field test |
 | AC-19 Non-notification demo | Auto code check, state linkage webhook | shell/webhook tests |
 | AC-20 No hand-edited config for notifications | All UI operations | UI source review; live page verification remains subject to the verification limits in the delivery report |
+| Sequential/concurrent composition | composite `mode`, ordered members, nested composites, `stopOnError`, browser acknowledgment completion | sequential/concurrent mode tests; browser ack tests |

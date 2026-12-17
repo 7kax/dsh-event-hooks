@@ -3,22 +3,92 @@
 import {
   EVENT_TYPES, eventLabel, newEventId, projectOf, clone, errorText,
 } from './protocol.js'
-import { evaluateCondition } from './conditions.js'
 
 /** In-memory queue of actions that must run in the browser (notifications and sounds). */
 export class BrowserActionQueue {
-  constructor({ limit = 200 } = {}) {
+  constructor({ limit = 200, ackTimeoutMs = 15000, presenceMs = 5000 } = {}) {
     this.limit = limit
+    this.ackTimeoutMs = ackTimeoutMs
+    this.presenceMs = presenceMs
     this.sequence = 0
     this.items = []
+    this.pending = new Map()
+    this.lastPollAt = 0
+  }
+
+  /** Record that a browser page is polling for actions. */
+  markPoll() {
+    this.lastPollAt = Date.now()
+  }
+
+  /** Whether a browser page has polled recently enough to execute actions. */
+  hasBrowser() {
+    return this.lastPollAt > 0 && Date.now() - this.lastPollAt <= this.presenceMs
+  }
+
+  settle(seq, result) {
+    const pending = this.pending.get(seq)
+    if (pending === undefined) return false
+    this.pending.delete(seq)
+    clearTimeout(pending.timer)
+    pending.resolve(result)
+    return true
   }
 
   push(item) {
     this.sequence += 1
     const entry = { seq: this.sequence, ...item }
     this.items.push(entry)
-    if (this.items.length > this.limit) this.items.splice(0, this.items.length - this.limit)
+    if (this.items.length > this.limit) {
+      const evicted = this.items.splice(0, this.items.length - this.limit)
+      for (const old of evicted) {
+        this.settle(old.seq, {
+          ok: false,
+          status: 'skipped',
+          code: 'evicted',
+          message: 'Browser action left the queue before it was acknowledged',
+        })
+      }
+    }
     return entry
+  }
+
+  /** Queue one action and wait for the browser to acknowledge it. */
+  async enqueueAndWait(item) {
+    if (!this.hasBrowser()) {
+      return {
+        accepted: false,
+        result: { ok: false, status: 'skipped', code: 'no-browser', message: 'No DSH page is open' },
+      }
+    }
+    const entry = this.push(item)
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(entry.seq)
+        resolve({
+          ok: false,
+          status: 'timeout',
+          code: 'timeout',
+          message: `Browser did not acknowledge within ${this.ackTimeoutMs} ms`,
+        })
+      }, this.ackTimeoutMs)
+      this.pending.set(entry.seq, { resolve, timer })
+    })
+    return { accepted: true, entry, result }
+  }
+
+  /** Resolve pending actions from the browser's queue-result report. */
+  resolveResults(results) {
+    for (const item of Array.isArray(results) ? results : []) {
+      if (!isPlainObject(item) || typeof item.seq !== 'number') continue
+      const ok = item.ok === true
+      this.settle(item.seq, {
+        ok,
+        status: ok ? 'success' : 'error',
+        code: isText(item.code) ? item.code : (ok ? 'ok' : 'error'),
+        message: isText(item.message) ? item.message : (ok ? 'Browser action completed' : 'Browser action failed'),
+      })
+    }
   }
 
   since(after) {
@@ -42,6 +112,14 @@ export class BrowserActionQueue {
   }
 
   clear() {
+    for (const seq of [...this.pending.keys()]) {
+      this.settle(seq, {
+        ok: false,
+        status: 'skipped',
+        code: 'cancelled',
+        message: 'Browser action was cancelled',
+      })
+    }
     this.items = []
   }
 }
@@ -111,59 +189,133 @@ export class EventHooksEngine {
   }
 
   /**
-   * Evaluate every active hook for one event and run matching actions concurrently.
+   * Evaluate every enabled root plan for one event. Root plans run concurrently;
+   * a sequential composite inside a root runs its children in order.
    * @returns {Promise<object[]>} per-action results; never rejects
    */
   async dispatch(event) {
-    let matches = []
+    let plans = []
     try {
-      matches = this.presets.matchHooks(event.type, event)
+      plans = this.presets.plansForEvent(event.type, event)
     } catch (error) {
       this.log.warn?.('[event-hooks] Could not resolve hooks:', errorText(error))
       return []
     }
-    if (matches.length === 0) return []
-    const settled = await Promise.allSettled(matches.map(async (match) => {
-      const result = await this.runHook(match, event, { test: false })
-      return {
-        presetId: match.ownerId,
-        hookId: match.hookId,
-        actionType: match.hook.action.type,
-        ...result,
+    if (plans.length === 0) return []
+    const settled = await Promise.allSettled(plans.map(plan => this.executePlan(plan, event, { test: false, rootPresetId: plan.presetId })))
+    const results = []
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') {
+        results.push(...outcome.value)
+        return
       }
-    }))
-    return settled.map((outcome, index) => {
-      if (outcome.status === 'fulfilled') return outcome.value
-      const match = matches[index]
-      return {
-        presetId: match.ownerId,
-        hookId: match.hookId,
-        actionType: match.hook.action.type,
+      const plan = plans[index]
+      results.push({
+        presetId: plan.presetId,
+        rootPresetId: plan.presetId,
+        actionType: plan.kind === 'composite' ? 'composite' : 'preset',
         ok: false,
         status: 'error',
         code: 'error',
         message: errorText(outcome.reason),
-      }
+      })
     })
+    return results
   }
 
   /**
-   * Run one hook's action, honoring approval and timeouts.
-   * Client-side actions are queued (or returned in test mode).
+   * Execute one preset node (its hooks concurrently) or composite node
+   * (children concurrent or sequential).
+   */
+  async executePlan(node, event, { test = false, allowUnapprovedShell = false, rootPresetId } = {}) {
+    if (node.kind === 'preset') {
+      const settled = await Promise.allSettled(node.hooks.map(async (match) => {
+        const result = await this.runHook(match, event, { test, allowUnapprovedShell })
+        return {
+          presetId: match.ownerId,
+          hookId: match.hookId,
+          actionType: match.hook.action.type,
+          ...(rootPresetId !== undefined ? { rootPresetId } : {}),
+          ...result,
+        }
+      }))
+      return settled.map((outcome, index) => {
+        if (outcome.status === 'fulfilled') return outcome.value
+        const match = node.hooks[index]
+        return {
+          presetId: match.ownerId,
+          hookId: match.hookId,
+          actionType: match.hook.action.type,
+          ...(rootPresetId !== undefined ? { rootPresetId } : {}),
+          ok: false,
+          status: 'error',
+          code: 'error',
+          message: errorText(outcome.reason),
+        }
+      })
+    }
+    if (node.mode === 'sequential') {
+      const results = []
+      for (const child of node.children) {
+        let childResults
+        try {
+          childResults = await this.executePlan(child, event, { test, allowUnapprovedShell, rootPresetId })
+        } catch (error) {
+          childResults = [{
+            presetId: child.presetId,
+            ...(rootPresetId !== undefined ? { rootPresetId } : {}),
+            actionType: child.kind === 'composite' ? 'composite' : 'preset',
+            ok: false,
+            status: 'error',
+            code: 'error',
+            message: errorText(error),
+          }]
+        }
+        results.push(...childResults)
+        if (test === true && childResults.some(result => result.code === 'shell-confirm')) break
+        if (node.stopOnError === true && childResults.some(result => result.ok !== true)) break
+      }
+      return results
+    }
+    const settled = await Promise.allSettled(node.children.map(child => this.executePlan(child, event, { test, allowUnapprovedShell, rootPresetId })))
+    const results = []
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') {
+        results.push(...outcome.value)
+        return
+      }
+      const child = node.children[index]
+      results.push({
+        presetId: child.presetId,
+        ...(rootPresetId !== undefined ? { rootPresetId } : {}),
+        actionType: child.kind === 'composite' ? 'composite' : 'preset',
+        ok: false,
+        status: 'error',
+        code: 'error',
+        message: errorText(outcome.reason),
+      })
+    })
+    return results
+  }
+
+  /**
+   * Run one hook's action, honoring approval, timeouts, and browser acknowledgment.
+   * Client-side actions are returned in test mode.
    */
   async runHook(match, event, { test = false, allowUnapprovedShell = false } = {}) {
     const hook = match.hook
     if (hook.actionDefinition?.clientSide === true || hook.clientSide === true) {
       const action = finalizeClientAction(hook.actionDefinition, hook.action.params, event)
       if (test) return { ok: true, status: 'client', code: 'client', message: 'Run in the browser', clientAction: action }
-      this.queue.push({
+      const started = Date.now()
+      const { result } = await this.queue.enqueueAndWait({
         eventId: event.id,
         eventType: event.type,
         presetId: match.ownerId,
         hookId: match.hookId,
         action,
       })
-      return { ok: true, status: 'queued', code: 'client', message: 'Queued for the browser', clientAction: action }
+      return { ...result, durationMs: Date.now() - started }
     }
     return this.executeAction(hook.action.type, hook.action.params, event, {
       test,
@@ -338,13 +490,14 @@ export class EventHooksEngine {
       const result = await this.executeAction(input.type, resolved.params, event, { test: true, allowUnapprovedShell: confirmShell })
       return { event, eventType, results: [{ ...result, actionType: input.type }] }
     }
+    const targetOptions = {
+      presetId: options.presetId,
+      params: options.params,
+      definition: options.definition,
+    }
     let target
     try {
-      target = this.presets.testTarget({
-        presetId: options.presetId,
-        params: options.params,
-        definition: options.definition,
-      })
+      target = this.presets.testTarget(targetOptions)
     } catch (error) {
       return { event: undefined, eventType: 'task.completed', results: [{ ok: false, status: 'error', code: 'error', message: errorText(error), actionType: 'preset' }] }
     }
@@ -352,36 +505,20 @@ export class EventHooksEngine {
       ? options.eventType
       : (target.eventTypes[0] ?? 'task.completed')
     const event = this.mockEvent(eventType, mock)
-    const matches = target.hooks.filter((hook) => {
-      if (!hook.events.includes(eventType)) return false
-      if (hook.errors.some(error => (error.code === 'invalid' && (error.field === 'condition' || error.field === 'events')))) return false
-      try {
-        return evaluateCondition(hook.conditionAst, event)
-      } catch {
-        return false
-      }
-    })
-    if (matches.length === 0) {
+    try {
+      target = this.presets.testTarget({ ...targetOptions, eventType, event })
+    } catch (error) {
+      return { event, eventType, results: [{ ok: false, status: 'error', code: 'error', message: errorText(error), actionType: 'preset' }] }
+    }
+    if (target.plan === null || target.plan === undefined) {
       return { event, eventType, results: [], message: 'No hook matches this event in the test' }
     }
-    const settled = await Promise.allSettled(matches.map(async (hook) => {
-      const result = await this.runHook({
-        ownerId: options.presetId ?? 'draft',
-        hookId: hook.id,
-        hook,
-      }, event, { test: true, allowUnapprovedShell: confirmShell })
-      return { ...result, hookId: hook.id, actionType: hook.action.type }
-    }))
-    return {
-      event,
-      eventType,
-      results: settled.map((outcome, index) => outcome.status === 'fulfilled'
-        ? outcome.value
-        : {
-          ok: false, status: 'error', code: 'error', message: errorText(outcome.reason),
-          hookId: matches[index].id, actionType: matches[index].action.type,
-        }),
-    }
+    const results = await this.executePlan(target.plan, event, {
+      test: true,
+      allowUnapprovedShell: confirmShell,
+      rootPresetId: target.plan.presetId,
+    })
+    return { event, eventType, results }
   }
 }
 

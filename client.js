@@ -85,6 +85,20 @@ window.__ModuleLoader__.load({
       compositeTitleEdit: 'Edit composite preset',
       compositeMembers: 'Choose presets',
       compositeNoMembers: 'No available presets.',
+      compositeMode: 'Execution mode',
+      modeConcurrent: 'Concurrent',
+      modeSequential: 'Sequential',
+      modeHint: 'Concurrent starts all matching members at once. Sequential waits for each member to finish before starting the next.',
+      membersOrdered: 'Members (execution order)',
+      membersEmpty: 'No members selected yet.',
+      availableMembers: 'Add or remove members',
+      moveUp: 'Move up',
+      moveDown: 'Move down',
+      removeMember: 'Remove member',
+      stopOnError: 'Stop after a failed step',
+      stopOnErrorHint: 'When off, a failed or timed-out step still allows the next step to run.',
+      modeSummary: 'Mode: {mode}',
+      compositeTag: 'composite',
       create: 'Create',
       deleteTitle: 'Delete preset',
       deleteConfirm: 'Delete "{name}"? This cannot be undone.',
@@ -231,6 +245,20 @@ window.__ModuleLoader__.load({
       compositeTitleEdit: '编辑组合预设',
       compositeMembers: '选择预设',
       compositeNoMembers: '没有可选的预设。',
+      compositeMode: '执行方式',
+      modeConcurrent: '并发',
+      modeSequential: '顺序',
+      modeHint: '并发会同时启动所有匹配的成员；顺序会等待前一个成员执行完毕后再启动下一个。',
+      membersOrdered: '成员（执行顺序）',
+      membersEmpty: '还没有选择成员。',
+      availableMembers: '添加或移除成员',
+      moveUp: '上移',
+      moveDown: '下移',
+      removeMember: '移除成员',
+      stopOnError: '某一步失败后停止',
+      stopOnErrorHint: '关闭时，即使某一步失败或超时，也会继续执行下一步。',
+      modeSummary: '执行方式：{mode}',
+      compositeTag: '组合',
       create: '创建',
       deleteTitle: '删除预设',
       deleteConfirm: '确定删除“{name}”吗？此操作无法撤销。',
@@ -1278,20 +1306,62 @@ window.__ModuleLoader__.load({
     function CompositeModal({ composite, data, t, locale, onClose, onState, onNotice }) {
       const [name, setName] = useState(composite ? bi(composite.name, locale) : '')
       const [description, setDescription] = useState(composite ? (bi(composite.description, locale) || '') : '')
-      const [members, setMembers] = useState(composite ? (composite.members || []).map(member => member.id) : [])
+      const [mode, setMode] = useState(composite && composite.mode === 'sequential' ? 'sequential' : 'concurrent')
+      const [stopOnError, setStopOnError] = useState(composite ? composite.stopOnError === true : false)
+      const [members, setMembers] = useState(composite
+        ? (composite.memberIds || (composite.members || []).map(member => member.id))
+        : [])
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
-      const available = (data.presets || []).filter(item => item.kind !== 'composite')
+      const presets = data.presets || []
+      const byId = new Map(presets.map(item => [item.id, item]))
+      const reaches = (startId, targetId, seen = new Set()) => {
+        if (startId === targetId) return true
+        if (seen.has(startId)) return false
+        seen.add(startId)
+        const item = byId.get(startId)
+        for (const id of (item && item.memberIds) || []) {
+          if (id === targetId || reaches(id, targetId, seen)) return true
+        }
+        return false
+      }
+      const forbidden = new Set()
+      if (composite) {
+        forbidden.add(composite.id)
+        for (const item of presets) {
+          if (item.id !== composite.id && item.kind === 'composite' && reaches(item.id, composite.id)) forbidden.add(item.id)
+        }
+      }
+      const available = presets.filter(item => !forbidden.has(item.id))
 
       function toggleMember(id, checked) {
-        setMembers(previous => checked ? [...previous, id] : previous.filter(item => item !== id))
+        setMembers(previous => checked
+          ? (previous.includes(id) ? previous : [...previous, id])
+          : previous.filter(item => item !== id))
+      }
+
+      function moveMember(index, delta) {
+        setMembers(previous => {
+          const target = index + delta
+          if (target < 0 || target >= previous.length) return previous
+          const next = [...previous]
+          const [item] = next.splice(index, 1)
+          next.splice(target, 0, item)
+          return next
+        })
       }
 
       async function save() {
         setBusy(true)
         setError('')
         try {
-          const payload = { name, description, members }
+          const payload = {
+            name,
+            description,
+            mode,
+            stopOnError: mode === 'sequential' ? stopOnError : false,
+            members,
+          }
           const result = composite
             ? await runOp('updateComposite', Object.assign({ presetId: composite.id }, payload))
             : await runOp('createComposite', payload)
@@ -1325,8 +1395,59 @@ window.__ModuleLoader__.load({
             h('span', { className: 'eh-field-label' }, t('description')),
             h('textarea', { className: 'eh-input eh-textarea', rows: 2, value: description, onChange: event => setDescription(event.target.value) }),
           ),
+          h('label', { className: 'eh-field' },
+            h('span', { className: 'eh-field-label' }, t('compositeMode')),
+            h('select', { className: 'eh-input', value: mode, onChange: event => setMode(event.target.value) },
+              h('option', { value: 'concurrent' }, t('modeConcurrent')),
+              h('option', { value: 'sequential' }, t('modeSequential')),
+            ),
+            h('span', { className: 'eh-help' }, t('modeHint')),
+          ),
+          mode === 'sequential' ? h('div', { className: 'eh-field' },
+            h('label', { className: 'eh-check-row' },
+              h('input', {
+                type: 'checkbox',
+                checked: stopOnError,
+                onChange: event => setStopOnError(event.target.checked),
+              }),
+              h('span', null, t('stopOnError')),
+            ),
+            h('span', { className: 'eh-help' }, t('stopOnErrorHint')),
+          ) : null,
           h('div', { className: 'eh-field' },
-            h('span', { className: 'eh-field-label' }, t('compositeMembers')),
+            h('span', { className: 'eh-field-label' }, t('membersOrdered')),
+            members.length === 0
+              ? h('div', { className: 'eh-help' }, t('membersEmpty'))
+              : h('div', { className: 'eh-stack' }, members.map((id, index) => {
+                const item = byId.get(id)
+                return h('div', { key: id, className: 'eh-check-row' },
+                  h('span', null, String(index + 1) + '.'),
+                  h('span', null, (item && item.icon ? item.icon + ' ' : '') + (item ? bi(item.name, locale) : id)),
+                  item && item.kind === 'composite' ? h('span', { className: 'eh-help' }, '(' + t('compositeTag') + ')') : null,
+                  h(Button, {
+                    disabled: busy || index === 0,
+                    onClick: () => moveMember(index, -1),
+                    title: t('moveUp'),
+                    ariaLabel: t('moveUp'),
+                  }, '↑'),
+                  h(Button, {
+                    disabled: busy || index === members.length - 1,
+                    onClick: () => moveMember(index, 1),
+                    title: t('moveDown'),
+                    ariaLabel: t('moveDown'),
+                  }, '↓'),
+                  h(Button, {
+                    tone: 'danger',
+                    disabled: busy,
+                    onClick: () => toggleMember(id, false),
+                    title: t('removeMember'),
+                    ariaLabel: t('removeMember'),
+                  }, '×'),
+                )
+              })),
+          ),
+          h('div', { className: 'eh-field' },
+            h('span', { className: 'eh-field-label' }, t('availableMembers')),
             available.length === 0 ? h('div', { className: 'eh-empty' }, t('compositeNoMembers')) : h('div', { className: 'eh-options' },
               available.map(item => h('label', { key: item.id, className: 'eh-check-row' },
                 h('input', {
@@ -1335,6 +1456,7 @@ window.__ModuleLoader__.load({
                   onChange: event => toggleMember(item.id, event.target.checked),
                 }),
                 h('span', null, (item.icon ? item.icon + ' ' : '') + bi(item.name, locale)),
+                item.kind === 'composite' ? h('span', { className: 'eh-help' }, '(' + t('compositeTag') + ')') : null,
                 h(StatusPill, { status: item.status, t }),
               )),
             ),
@@ -1429,6 +1551,33 @@ window.__ModuleLoader__.load({
       actions.push(h(Button, { key: 'export', disabled: busy, onClick: onExport }, t('export')))
       if (preset.kind !== 'builtin') actions.push(h(Button, { key: 'delete', tone: 'danger', disabled: busy, onClick: onDelete }, t('delete')))
 
+      const byId = new Map((data.presets || []).map(item => [item.id, item]))
+      const modeText = composite
+        ? t('modeSummary', { mode: t(preset.mode === 'sequential' ? 'modeSequential' : 'modeConcurrent') })
+          + (preset.stopOnError === true ? ' · ' + t('stopOnError') : '')
+        : ''
+      const renderMemberTree = (ids, seen) => h('ul', { className: 'eh-member-list' }, (ids || []).map(id => {
+        const member = byId.get(id)
+        if (!member) return null
+        const memberUsesBrowser = Array.isArray(member.clientActionTypes)
+          && member.clientActionTypes.includes('browser-notification')
+        const memberStatus = memberUsesBrowser && browserPermission !== 'granted'
+          ? 'unconfigured'
+          : member.status
+        const nestedIds = member.kind === 'composite' ? (member.memberIds || []) : []
+        return h('li', { key: id, className: 'eh-member' },
+          h('span', null, (member.icon || '•') + ' '),
+          h('span', { className: 'eh-member-name' }, bi(member.name, locale) || member.id),
+          member.kind === 'composite'
+            ? h('span', { className: 'eh-help' }, ' · ' + t(member.mode === 'sequential' ? 'modeSequential' : 'modeConcurrent'))
+            : null,
+          h(StatusPill, { status: memberStatus, t }),
+          member.kind === 'composite' && nestedIds.length > 0 && !seen.has(id)
+            ? renderMemberTree(nestedIds, new Set([...seen, id]))
+            : null,
+        )
+      }))
+
       return h('li', { className: 'eh-row' },
         h('div', { className: 'eh-row-main' },
           h('span', { className: 'eh-row-icon', 'aria-hidden': 'true' }, preset.icon || '⚙️'),
@@ -1438,6 +1587,7 @@ window.__ModuleLoader__.load({
               h(StatusPill, { status: displayStatus, t }),
             ),
             bi(preset.description, locale) ? h('div', { className: 'eh-row-desc' }, bi(preset.description, locale)) : null,
+            modeText ? h('div', { className: 'eh-row-note' }, modeText) : null,
             comboActiveText ? h('div', { className: 'eh-row-note' }, comboActiveText) : null,
             reason ? h('div', { className: 'eh-row-note eh-row-note-warn' }, reason) : null,
             permissionBlocked
@@ -1453,18 +1603,12 @@ window.__ModuleLoader__.load({
                 'aria-expanded': expanded,
                 onClick: () => setExpanded(value => !value),
               }, expanded ? t('hideMembers', { count: preset.members.length }) : t('showMembers', { count: preset.members.length })),
-              expanded ? h('ul', { className: 'eh-member-list' }, preset.members.map(member => {
-                const memberUsesBrowser = Array.isArray(member.clientActionTypes)
-                  && member.clientActionTypes.includes('browser-notification')
-                const memberStatus = memberUsesBrowser && browserPermission !== 'granted'
-                  ? 'unconfigured'
-                  : member.status
-                return h('li', { key: member.id, className: 'eh-member' },
-                  h('span', null, (member.icon || '•') + ' '),
-                  h('span', { className: 'eh-member-name' }, bi(member.name, locale) || member.id),
-                  h(StatusPill, { status: memberStatus, t }),
+              expanded
+                ? renderMemberTree(
+                  preset.memberIds || (preset.members || []).map(member => member.id),
+                  new Set([preset.id]),
                 )
-              })) : null,
+                : null,
             ) : null,
           ),
         ),
@@ -1611,7 +1755,11 @@ window.__ModuleLoader__.load({
         const created = next && (next.presets || []).find(item => item.id === outcome.value.presetId)
         if (created) {
           setNotice({ tone: 'ok', text: t('noteForked') })
-          setModal({ kind: 'edit', draft: toDraft(created, next.actionTypes || []) })
+          if (created.kind === 'composite') {
+            setModal({ kind: 'composite', compositeId: created.id })
+          } else {
+            setModal({ kind: 'edit', draft: toDraft(created, next.actionTypes || []) })
+          }
         }
       }
 
@@ -1927,7 +2075,12 @@ window.__ModuleLoader__.load({
                     let lastFailureCode = null
                     for (const item of items) {
                       const executed = await executeClientAction(item.action)
-                      results.push({ seq: item.seq, ok: executed.ok, message: executed.message })
+                      results.push({
+                        seq: item.seq,
+                        ok: executed.ok,
+                        code: executed.code || (executed.ok ? 'ok' : 'error'),
+                        message: executed.message,
+                      })
                       if (!executed.ok) {
                         lastFailure = executed.message
                         lastFailureCode = executed.code || 'error'

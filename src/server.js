@@ -90,6 +90,7 @@ export function createServer({ presets, engine, queue, log = console }) {
     methods: ['GET'],
     requestBody: 'buffered',
     fetch: async (request) => {
+      if (typeof queue.markPoll === 'function') queue.markPoll()
       const url = new URL(request.url)
       const raw = url.searchParams.get('after')
       if (raw === null) return json({ ok: true, cursor: queue.cursor(), items: [] })
@@ -110,6 +111,7 @@ export function createServer({ presets, engine, queue, log = console }) {
         return json(failure('bad-request', 'Request body must be a JSON object'), 400)
       }
       const results = Array.isArray(body.results) ? body.results : []
+      if (typeof queue.resolveResults === 'function') queue.resolveResults(results)
       for (const item of results) {
         if (!isPlainObject(item)) continue
         if (item.ok === true) continue
@@ -162,6 +164,8 @@ export function createServer({ presets, engine, queue, log = console }) {
           description: body.description,
           members: body.members,
           icon: body.icon,
+          mode: body.mode,
+          stopOnError: body.stopOnError,
         })
         return { ok: true, presetId: result.id }
       }
@@ -171,6 +175,8 @@ export function createServer({ presets, engine, queue, log = console }) {
           description: body.description,
           members: body.members,
           icon: body.icon,
+          mode: body.mode,
+          stopOnError: body.stopOnError,
         })
         return { ok: true, presetId: result.id }
       }

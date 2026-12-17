@@ -86,6 +86,8 @@
       "description": "Browser notification, sound, and the long task reminder together.",
       "icon": "🧩",
       "enabled": false,
+      "mode": "concurrent",
+      "stopOnError": false,
       "members": [
         "builtin.browser-notification",
         "builtin.sound",

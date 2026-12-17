@@ -49,6 +49,54 @@ function unique(list) {
   return [...new Set(list)]
 }
 
+const NON_BLOCKING_ERROR_CODES = new Set(['missing', 'approval', 'member-unconfigured'])
+
+function isNonBlockingError(code) {
+  return NON_BLOCKING_ERROR_CODES.has(code)
+}
+
+function isCompositeMode(value) {
+  return value === 'concurrent' || value === 'sequential'
+}
+
+/** Composite ids that participate in a reference cycle. */
+function findCompositeCycleIds(composites) {
+  const map = new Map(composites.map(item => [item.id, item]))
+  const state = new Map()
+  const stack = []
+  const cycleIds = new Set()
+  const visit = (id) => {
+    const status = state.get(id)
+    if (status === 1) {
+      const index = stack.indexOf(id)
+      if (index >= 0) {
+        for (let position = index; position < stack.length; position += 1) cycleIds.add(stack[position])
+      }
+      return
+    }
+    if (status === 2) return
+    state.set(id, 1)
+    stack.push(id)
+    const item = map.get(id)
+    for (const memberId of Array.isArray(item?.members) ? item.members : []) {
+      if (map.has(memberId)) visit(memberId)
+    }
+    stack.pop()
+    state.set(id, 2)
+  }
+  for (const id of map.keys()) visit(id)
+  return cycleIds
+}
+
+/** Every leaf preset hook reachable through nested composites. */
+function collectDescriptorHooks(descriptor, seen = new Set()) {
+  if (!descriptor) return []
+  if (descriptor.kind !== 'composite') return descriptor.hooks ?? []
+  if (seen.has(descriptor.id)) return []
+  seen.add(descriptor.id)
+  return descriptor.members.flatMap(member => collectDescriptorHooks(member, seen))
+}
+
 function readValues(schema, values) {
   const result = {}
   const errors = []
@@ -250,6 +298,8 @@ export class PresetManager {
           description: typeof item.description === 'string' ? item.description : '',
           icon: typeof item.icon === 'string' ? item.icon : '🧩',
           enabled: item.enabled === true,
+          mode: isCompositeMode(item.mode) ? item.mode : 'concurrent',
+          stopOnError: item.stopOnError === true,
           members: Array.isArray(item.members) ? unique(item.members.filter(isNonEmptyString)) : [],
         })
       }
@@ -438,6 +488,7 @@ export class PresetManager {
         paramsSchema: definition.params,
         paramValues: paramResult.values,
         hooks: analyzed,
+        memberIds: [],
         members: [],
         errors,
         enabledBy: [],
@@ -472,6 +523,7 @@ export class PresetManager {
         sourcePresetId: preset.sourcePresetId,
         hooks: analyzed,
         rawHooks: preset.hooks,
+        memberIds: [],
         members: [],
         errors,
         enabledBy: [],
@@ -481,30 +533,9 @@ export class PresetManager {
       map.set(descriptor.id, descriptor)
       descriptors.push(descriptor)
     }
+    const cycleIds = findCompositeCycleIds(this.config.composites)
+    const compositeConfigs = new Map(this.config.composites.map(item => [item.id, item]))
     for (const composite of this.config.composites) {
-      const errors = []
-      const members = []
-      if (!Array.isArray(composite.members) || composite.members.length === 0) {
-        errors.push({ code: 'invalid', field: 'members', message: 'A composite preset needs at least one member' })
-      }
-      for (const memberId of composite.members ?? []) {
-        const member = map.get(memberId)
-        if (member === undefined) {
-          errors.push({ code: 'member-missing', field: 'members', message: `Member preset does not exist: ${memberId}` })
-          continue
-        }
-        if (member.kind === 'composite') {
-          errors.push({ code: 'invalid', field: 'members', message: 'Composite presets cannot contain other composite presets' })
-          continue
-        }
-        const memberErrors = errorsOf(member)
-        if (memberErrors.some(error => error.code === 'invalid' || error.code === 'unknown-action' || error.code === 'member-missing' || error.code === 'member-invalid')) {
-          errors.push({ code: 'member-invalid', field: 'members', message: `Member preset is invalid: ${memberId}` })
-        } else if (memberErrors.length > 0) {
-          errors.push({ code: 'member-unconfigured', field: 'members', message: `Member preset needs configuration: ${memberId}` })
-        }
-        members.push(member)
-      }
       const descriptor = {
         id: composite.id,
         kind: 'composite',
@@ -512,47 +543,100 @@ export class PresetManager {
         description: composite.description ?? '',
         icon: composite.icon ?? '🧩',
         enabled: composite.enabled === true,
+        mode: isCompositeMode(composite.mode) ? composite.mode : 'concurrent',
+        stopOnError: composite.stopOnError === true,
         hooks: [],
-        members,
-        errors,
+        memberIds: Array.isArray(composite.members) ? [...composite.members] : [],
+        members: [],
+        errors: cycleIds.has(composite.id)
+          ? [{ code: 'invalid', field: 'members', message: 'Composite presets cannot reference each other in a cycle' }]
+          : [],
         enabledBy: [],
         referencedBy: [],
       }
       map.set(descriptor.id, descriptor)
       descriptors.push(descriptor)
     }
-    // Resolve composite references after every member exists.
+    const resolvedComposites = new Set()
+    const resolveComposite = (id) => {
+      if (resolvedComposites.has(id)) return map.get(id)
+      const composite = compositeConfigs.get(id)
+      const descriptor = map.get(id)
+      if (composite === undefined || descriptor === undefined) return descriptor
+      resolvedComposites.add(id)
+      if (cycleIds.has(id)) return descriptor
+      const errors = []
+      const rawMembers = Array.isArray(composite.members) ? composite.members : []
+      if (rawMembers.length === 0) {
+        errors.push({ code: 'invalid', field: 'members', message: 'A composite preset needs at least one member' })
+      }
+      const members = []
+      for (const memberId of rawMembers) {
+        const member = map.get(memberId)
+        if (member === undefined) {
+          errors.push({ code: 'member-missing', field: 'members', message: `Member preset does not exist: ${memberId}` })
+          continue
+        }
+        if (member.kind === 'composite' && !cycleIds.has(memberId)) resolveComposite(memberId)
+        members.push(member)
+        const memberErrors = errorsOf(member)
+        if (memberErrors.some(error => !isNonBlockingError(error.code))) {
+          errors.push({ code: 'member-invalid', field: 'members', message: `Member preset is invalid: ${memberId}` })
+        } else if (memberErrors.length > 0) {
+          errors.push({ code: 'member-unconfigured', field: 'members', message: `Member preset needs configuration: ${memberId}` })
+        }
+      }
+      descriptor.members = members
+      descriptor.memberIds = rawMembers
+      descriptor.errors = [...descriptor.errors, ...errors]
+      return descriptor
+    }
+    for (const composite of this.config.composites) {
+      if (!cycleIds.has(composite.id)) resolveComposite(composite.id)
+    }
+    // Direct references, including references between composites.
     for (const composite of this.config.composites) {
       const descriptor = map.get(composite.id)
-      for (const memberId of composite.members ?? []) {
+      for (const memberId of Array.isArray(composite.members) ? composite.members : []) {
         const member = map.get(memberId)
-        if (member !== undefined && member.kind !== 'composite') member.referencedBy.push({ id: descriptor.id, name: descriptor.name, enabled: descriptor.enabled === true && errorsOf(descriptor).length === 0 })
-      }
-    }
-    // Effective enable sources.
-    for (const descriptor of descriptors) {
-      if (descriptor.kind === 'composite') {
-        if (descriptor.enabled && errorsOf(descriptor).length === 0) descriptor.enabledBy.push({ type: 'self', id: descriptor.id, name: descriptor.name })
-        continue
-      }
-      if (descriptor.enabled && errorsOf(descriptor).length === 0) {
-        descriptor.enabledBy.push({ type: 'self', id: descriptor.id, name: descriptor.name })
-      }
-    }
-    for (const composite of descriptors.filter(item => item.kind === 'composite')) {
-      if (!(composite.enabled && errorsOf(composite).length === 0)) continue
-      for (const member of composite.members) {
-        if (member !== undefined && !member.enabledBy.some(source => source.type === 'composite' && source.id === composite.id)) {
-          member.enabledBy.push({ type: 'composite', id: composite.id, name: composite.name })
-        }
+        if (member === undefined || member === descriptor) continue
+        member.referencedBy.push({ id: descriptor.id, name: descriptor.name, enabled: descriptor.enabled === true && errorsOf(descriptor).length === 0 })
       }
     }
     for (const descriptor of descriptors) {
       const errors = errorsOf(descriptor)
-      const invalid = errors.some(error => !['missing', 'approval', 'member-unconfigured'].includes(error.code))
-      const missing = errors.some(error => ['missing', 'approval', 'member-unconfigured'].includes(error.code))
+      const missing = errors.some(error => isNonBlockingError(error.code))
       descriptor.valid = errors.length === 0
       descriptor.configured = !missing
+    }
+    // Self enable sources.
+    for (const descriptor of descriptors) {
+      if (descriptor.enabled && errorsOf(descriptor).length === 0) {
+        descriptor.enabledBy.push({ type: 'self', id: descriptor.id, name: descriptor.name })
+      }
+    }
+    // Enabled root composites activate every descendant, including nested composites.
+    const addCompositeSource = (member, source, seen) => {
+      if (!member) return
+      if (!member.enabledBy.some(item => item.type === 'composite' && item.id === source.id)) {
+        member.enabledBy.push({ ...source })
+      }
+      if (member.kind === 'composite' && !seen.has(member.id)) {
+        seen.add(member.id)
+        for (const child of member.members) addCompositeSource(child, source, seen)
+      }
+    }
+    for (const composite of descriptors.filter(item => item.kind === 'composite')) {
+      if (!(composite.enabled && errorsOf(composite).length === 0)) continue
+      const seen = new Set([composite.id])
+      for (const member of composite.members) {
+        addCompositeSource(member, { type: 'composite', id: composite.id, name: composite.name }, seen)
+      }
+    }
+    for (const descriptor of descriptors) {
+      const errors = errorsOf(descriptor)
+      const invalid = errors.some(error => !isNonBlockingError(error.code))
+      const missing = errors.some(error => isNonBlockingError(error.code))
       descriptor.effective = descriptor.valid && descriptor.enabledBy.length > 0
       descriptor.status = invalid ? 'invalid' : missing ? 'unconfigured' : descriptor.effective
         ? (descriptor.enabled ? 'enabled' : 'composite')
@@ -564,9 +648,7 @@ export class PresetManager {
 
   listPresets() {
     return this.buildDescriptors().list.map(descriptor => {
-      const hookEvents = descriptor.kind === 'composite'
-        ? unique(descriptor.members.flatMap(member => (member?.hooks ?? []).flatMap(hook => hook.events)))
-        : unique(descriptor.hooks.flatMap(hook => hook.events))
+      const hookEvents = unique(collectDescriptorHooks(descriptor).flatMap(hook => hook.events))
       const clientActionTypes = clientActionTypesOf(descriptor)
       return {
         id: descriptor.id,
@@ -576,6 +658,9 @@ export class PresetManager {
         icon: descriptor.icon,
         enabled: descriptor.enabled,
         sourcePresetId: descriptor.sourcePresetId,
+        mode: descriptor.kind === 'composite' ? descriptor.mode : undefined,
+        stopOnError: descriptor.kind === 'composite' ? descriptor.stopOnError === true : false,
+        memberIds: descriptor.kind === 'composite' ? [...descriptor.memberIds] : [],
         status: descriptor.status,
         valid: descriptor.valid === true,
         configured: descriptor.configured === true,
@@ -590,9 +675,12 @@ export class PresetManager {
         clientActionTypes,
         members: descriptor.members.map(member => ({
           id: member.id,
+          kind: member.kind,
           name: member.name,
           icon: member.icon,
           status: member.status,
+          mode: member.kind === 'composite' ? member.mode : undefined,
+          memberIds: member.kind === 'composite' ? [...member.memberIds] : [],
           clientActionTypes: clientActionTypesOf(member),
         })),
       }
@@ -615,76 +703,89 @@ export class PresetManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Effective hooks
+  // Composition plans
   // ---------------------------------------------------------------------------
 
-  /** Hooks active for one event type, deduplicated by owner preset and hook id. */
-  matchHooks(eventType, event) {
-    const { map, list } = this.buildDescriptors()
-    const matches = []
-    const seen = new Set()
-    const addPresetHooks = (owner) => {
-      for (const hook of owner.hooks) {
-        const key = `${owner.id}:${hook.id}`
-        if (seen.has(key)) continue
-        seen.add(key)
-        if (!hook.events.includes(eventType)) continue
-        if (hook.errors.length > 0) continue
-        if (!evaluateCondition(hook.conditionAst, event)) continue
-        matches.push({ ownerId: owner.id, hookId: hook.id, hook, clientSide: hook.clientSide === true })
-      }
-    }
+  /**
+   * Execution plans for one event. Every enabled valid preset/composite is an
+   * independent root plan; duplicates are removed only inside one root plan.
+   */
+  plansForEvent(eventType, event) {
+    const { list } = this.buildDescriptors()
+    const plans = []
     for (const descriptor of list) {
-      if (!descriptor.effective) continue
-      if (descriptor.kind === 'composite') {
-        for (const member of descriptor.members) {
-          if (member !== undefined && member.kind !== 'composite') addPresetHooks(member)
-        }
-      } else {
-        addPresetHooks(descriptor)
+      if (descriptor.enabled !== true || descriptor.valid !== true) continue
+      const used = new Set()
+      const plan = this.buildPlan(descriptor, eventType, event, used)
+      if (plan !== null) plans.push(plan)
+    }
+    return plans
+  }
+
+  /** Build a recursive execution plan for one preset or composite. */
+  buildPlan(descriptor, eventType, event, used, { ignoreApprovalErrors = false } = {}) {
+    if (descriptor === undefined || descriptor === null) return null
+    if (descriptor.kind === 'composite') {
+      const children = []
+      for (const member of descriptor.members ?? []) {
+        const child = this.buildPlan(member, eventType, event, used, { ignoreApprovalErrors })
+        if (child !== null) children.push(child)
+      }
+      if (children.length === 0) return null
+      return {
+        kind: 'composite',
+        presetId: descriptor.id,
+        mode: descriptor.mode,
+        stopOnError: descriptor.stopOnError === true,
+        children,
       }
     }
-    void map
+    const hooks = []
+    for (const hook of descriptor.hooks ?? []) {
+      if (!hook.events.includes(eventType)) continue
+      const blocking = ignoreApprovalErrors
+        ? hook.errors.filter(error => error.code !== 'approval')
+        : hook.errors
+      if (blocking.length > 0) continue
+      const key = `${descriptor.id}:${hook.id}`
+      if (used.has(key)) continue
+      if (!evaluateCondition(hook.conditionAst, event)) continue
+      used.add(key)
+      hooks.push({
+        ownerId: descriptor.id,
+        hookId: hook.id,
+        hook,
+        clientSide: hook.clientSide === true,
+      })
+    }
+    if (hooks.length === 0) return null
+    return { kind: 'preset', presetId: descriptor.id, hooks }
+  }
+
+  /** Flattened matches from all root plans; each match names its root preset. */
+  matchHooks(eventType, event) {
+    const matches = []
+    const walk = (node, rootPresetId) => {
+      if (node.kind === 'preset') {
+        for (const hook of node.hooks) matches.push({ ...hook, rootPresetId })
+      } else {
+        for (const child of node.children) walk(child, rootPresetId)
+      }
+    }
+    for (const plan of this.plansForEvent(eventType, event)) walk(plan, plan.presetId)
     return matches
   }
 
-  activeHooks() {
-    const { list } = this.buildDescriptors()
-    const out = []
-    const seen = new Set()
-    for (const descriptor of list) {
-      if (!descriptor.effective) continue
-      if (descriptor.kind === 'composite') {
-        for (const member of descriptor.members) {
-          if (member === undefined || member.kind === 'composite') continue
-          for (const hook of member.hooks) {
-            const key = `${member.id}:${hook.id}`
-            if (seen.has(key)) continue
-            seen.add(key)
-            out.push({ ownerId: member.id, hook })
-          }
-        }
-      } else {
-        for (const hook of descriptor.hooks) {
-          const key = `${descriptor.id}:${hook.id}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          out.push({ ownerId: descriptor.id, hook })
-        }
-      }
-    }
-    return out
-  }
-
-  /** Hooks resolved for a test target, using unsaved draft values when provided. */
-  testTarget({ presetId, params, definition } = {}) {
+  /** Resolve a test target and, when an event is supplied, its execution plan. */
+  testTarget({ presetId, params, definition, eventType, event } = {}) {
     let name = 'Preset'
+    let target = null
     let hooks = []
-    let approvals = {}
     if (isPlainObject(definition)) {
       name = typeof definition.name === 'string' ? definition.name : name
-      approvals = isPlainObject(definition.approvals) ? definition.approvals : {}
+      const approvals = isPlainObject(definition.approvals) ? definition.approvals : {}
       hooks = this.analyzeHooks(definition.hooks, approvals, { forTest: true })
+      target = { kind: 'custom', id: 'draft', hooks }
     } else {
       if (!isNonEmptyString(presetId)) fail('invalid', 'presetId or definition is required to test')
       const descriptor = this.getDescriptor(presetId)
@@ -696,28 +797,18 @@ export class PresetManager {
         const resolved = readValues(definitionOfBuiltin.params, merged)
         const rawHooks = definitionOfBuiltin.resolveHooks(resolved.values)
         hooks = this.analyzeHooks(rawHooks, state.approvals, { forTest: true })
-      } else if (descriptor.kind === 'composite') {
-        const all = []
-        const seen = new Set()
-        for (const member of descriptor.members) {
-          for (const hook of member.hooks) {
-            const key = `${member.id}:${hook.id}`
-            if (seen.has(key)) continue
-            seen.add(key)
-            all.push({ ...hook, errors: hook.errors.filter(error => error.code !== 'approval') })
-          }
-        }
-        hooks = all
-        name = localized(descriptor.name, 'en')
+        target = { kind: 'builtin', id: presetId, hooks }
       } else {
-        hooks = descriptor.hooks.map(hook => ({
-          ...hook,
-          errors: hook.errors.filter(error => error.code !== 'approval'),
-        }))
+        target = descriptor
+        hooks = collectDescriptorHooks(descriptor)
       }
     }
     const eventTypes = unique(hooks.flatMap(hook => hook.events))
-    return { name, hooks, eventTypes }
+    let plan = null
+    if (isNonEmptyString(eventType) && isPlainObject(event) && event.type === eventType) {
+      plan = this.buildPlan(target, eventType, event, new Set(), { ignoreApprovalErrors: true })
+    }
+    return { name, eventTypes, plan }
   }
 
   // ---------------------------------------------------------------------------
@@ -889,79 +980,120 @@ export class PresetManager {
   }
 
   fork(id, name) {
-    const descriptor = this.getDescriptor(id)
-    let hooks = []
-    if (descriptor.kind === 'composite') {
-      const seen = new Set()
-      for (const member of descriptor.members) {
-        for (const hook of member?.hooks ?? []) {
-          const key = `${member.id}:${hook.id}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          hooks.push(hook)
-        }
+    const root = this.getDescriptor(id)
+    const sourceName = localized(root.name, 'en') || root.id
+    const rootName = isNonEmptyString(name) ? name.trim() : `${sourceName} (Fork)`
+    const newCustom = []
+    const newComposites = []
+    const copied = new Map()
+    const copyDescriptor = (descriptor, isRoot = false) => {
+      if (copied.has(descriptor.id)) return copied.get(descriptor.id)
+      const copyName = isRoot
+        ? rootName
+        : `${localized(descriptor.name, 'en') || descriptor.id} (Fork)`
+      const description = typeof descriptor.description === 'string'
+        ? descriptor.description
+        : localized(descriptor.description, 'en')
+      if (descriptor.kind === 'composite') {
+        const copyId = newId('composite')
+        copied.set(descriptor.id, copyId)
+        const members = descriptor.members.map(member => copyDescriptor(member))
+        newComposites.push({
+          id: copyId,
+          name: copyName,
+          description,
+          icon: descriptor.icon ?? '🧩',
+          enabled: false,
+          mode: isCompositeMode(descriptor.mode) ? descriptor.mode : 'concurrent',
+          stopOnError: descriptor.stopOnError === true,
+          members,
+        })
+        return copyId
       }
-    } else {
-      hooks = descriptor.hooks
+      const copyId = newId('preset')
+      copied.set(descriptor.id, copyId)
+      const hooks = (descriptor.hooks ?? []).map(hook => ({
+        id: newId('hook'),
+        events: [...hook.events],
+        condition: hook.condition,
+        action: stripActionSecrets(this.actions, hook.action),
+      }))
+      newCustom.push({
+        id: copyId,
+        name: copyName,
+        description,
+        icon: descriptor.icon ?? '🧩',
+        enabled: false,
+        sourcePresetId: descriptor.id,
+        hooks,
+        approvals: {},
+      })
+      return copyId
     }
-    const copied = hooks.map(hook => ({
-      id: newId('hook'),
-      events: [...hook.events],
-      condition: hook.condition,
-      action: stripActionSecrets(this.actions, hook.action),
-    }))
-    const sourceName = localized(descriptor.name, 'en') || descriptor.id
-    const preset = {
-      id: newId('preset'),
-      name: isNonEmptyString(name) ? name.trim() : `${sourceName} (Fork)`,
-      description: typeof descriptor.description === 'string' ? descriptor.description : localized(descriptor.description, 'en'),
-      icon: descriptor.icon ?? '🧩',
-      enabled: false,
-      sourcePresetId: id,
-      hooks: copied,
-      approvals: {},
-    }
-    this.commit((config) => { config.custom.push(preset) })
-    return { id: preset.id, preset: this.getDescriptor(preset.id) }
+    const rootCopyId = copyDescriptor(root, true)
+    this.commit((config) => {
+      config.custom.push(...newCustom)
+      config.composites.push(...newComposites)
+    })
+    return { id: rootCopyId, preset: this.getDescriptor(rootCopyId) }
   }
 
   deletePreset(id, { force = false } = {}) {
     const descriptor = this.getDescriptor(id)
     if (descriptor.kind === 'builtin') fail('forbidden', 'Built-in presets cannot be deleted')
-    const references = descriptor.kind === 'custom'
-      ? this.config.composites.filter(composite => composite.members.includes(id))
-        .map(composite => ({ id: composite.id, name: composite.name }))
-      : []
+    const references = this.config.composites
+      .filter(composite => composite.id !== id && Array.isArray(composite.members) && composite.members.includes(id))
+      .map(composite => ({ id: composite.id, name: composite.name }))
     if (references.length > 0 && force !== true) {
       fail('referenced', 'Preset is referenced by composite presets', { references })
     }
     this.commit((config) => {
-      if (descriptor.kind === 'composite') {
-        config.composites = config.composites.filter(item => item.id !== id)
-        return
-      }
-      config.custom = config.custom.filter(item => item.id !== id)
+      if (descriptor.kind === 'composite') config.composites = config.composites.filter(item => item.id !== id)
+      else config.custom = config.custom.filter(item => item.id !== id)
       for (const composite of config.composites) {
-        composite.members = composite.members.filter(member => member !== id)
-        if (composite.members.length === 0) composite.enabled = false
+        if (!Array.isArray(composite.members)) continue
+        const next = composite.members.filter(member => member !== id)
+        if (next.length === composite.members.length) continue
+        composite.members = next
+        if (next.length === 0) composite.enabled = false
       }
     })
     return { id, removedFrom: references.map(reference => reference.id) }
   }
 
-  validateMembers(members) {
+  compositeReaches(startId, targetId, seen = new Set()) {
+    if (startId === targetId) return true
+    if (seen.has(startId)) return false
+    seen.add(startId)
+    const composite = this.config.composites.find(item => item.id === startId)
+    if (composite === undefined) return false
+    for (const memberId of Array.isArray(composite.members) ? composite.members : []) {
+      if (memberId === targetId) return true
+      if (this.config.composites.some(item => item.id === memberId)) {
+        if (this.compositeReaches(memberId, targetId, seen)) return true
+      }
+    }
+    return false
+  }
+
+  validateMembers(members, { currentId } = {}) {
     if (!Array.isArray(members) || members.length === 0) fail('invalid', 'A composite preset needs at least one member')
     const uniqueMembers = unique(members.filter(isNonEmptyString))
     if (uniqueMembers.length !== members.length) fail('invalid', 'Members must be unique preset ids')
     for (const memberId of uniqueMembers) {
       const descriptor = this.getDescriptor(memberId)
-      if (descriptor.kind === 'composite') fail('invalid', 'Composite presets cannot contain other composite presets')
+      if (currentId !== undefined && memberId === currentId) fail('invalid', 'Composite presets cannot reference themselves')
+      if (currentId !== undefined && descriptor.kind === 'composite' && this.compositeReaches(memberId, currentId)) {
+        fail('invalid', 'Composite presets cannot reference each other in a cycle')
+      }
     }
     return uniqueMembers
   }
 
-  createComposite({ name, description, members, icon } = {}) {
+  createComposite({ name, description, members, icon, mode, stopOnError } = {}) {
     if (!isNonEmptyString(name)) fail('invalid', 'Composite name is required')
+    if (mode !== undefined && !isCompositeMode(mode)) fail('invalid', 'Composite mode must be concurrent or sequential')
+    if (stopOnError !== undefined && typeof stopOnError !== 'boolean') fail('invalid', 'stopOnError must be a boolean')
     const ids = this.validateMembers(members)
     const composite = {
       id: newId('composite'),
@@ -969,22 +1101,30 @@ export class PresetManager {
       description: typeof description === 'string' ? description : '',
       icon: isNonEmptyString(icon) ? icon : '🧩',
       enabled: false,
+      mode: mode ?? 'concurrent',
+      stopOnError: stopOnError === true,
       members: ids,
     }
     this.commit((config) => { config.composites.push(composite) })
     return { id: composite.id, preset: this.getDescriptor(composite.id) }
   }
 
-  updateComposite(id, { name, description, members, icon } = {}) {
+  updateComposite(id, { name, description, members, icon, mode, stopOnError } = {}) {
     this.maybeReloadExternal()
     const existing = this.config.composites.find(item => item.id === id)
     if (existing === undefined) fail('not-found', `Composite preset not found: ${id}`)
+    if (mode !== undefined && !isCompositeMode(mode)) fail('invalid', 'Composite mode must be concurrent or sequential')
+    if (stopOnError !== undefined && typeof stopOnError !== 'boolean') fail('invalid', 'stopOnError must be a boolean')
     const next = {
       ...existing,
+      mode: isCompositeMode(existing.mode) ? existing.mode : 'concurrent',
+      stopOnError: existing.stopOnError === true,
       ...(name !== undefined ? { name: isNonEmptyString(name) ? name.trim() : existing.name } : {}),
       ...(description !== undefined ? { description: typeof description === 'string' ? description : '' } : {}),
       ...(icon !== undefined && isNonEmptyString(icon) ? { icon } : {}),
-      ...(members !== undefined ? { members: this.validateMembers(members) } : {}),
+      ...(mode !== undefined ? { mode } : {}),
+      ...(stopOnError !== undefined ? { stopOnError } : {}),
+      ...(members !== undefined ? { members: this.validateMembers(members, { currentId: id }) } : {}),
     }
     if (!isNonEmptyString(next.name)) fail('invalid', 'Composite name is required')
     this.commit((config) => {
@@ -999,21 +1139,7 @@ export class PresetManager {
   // ---------------------------------------------------------------------------
 
   exportedHooks(descriptor) {
-    let hooks = []
-    if (descriptor.kind === 'composite') {
-      const seen = new Set()
-      for (const member of descriptor.members) {
-        for (const hook of member?.hooks ?? []) {
-          const key = `${member.id}:${hook.id}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          hooks.push(hook)
-        }
-      }
-    } else {
-      hooks = descriptor.hooks
-    }
-    return hooks.map(hook => ({
+    return (descriptor.hooks ?? []).map(hook => ({
       id: newId('hook'),
       events: [...hook.events],
       condition: hook.condition,
@@ -1023,37 +1149,45 @@ export class PresetManager {
 
   exportPreset(id) {
     const descriptor = this.getDescriptor(id)
-    if (descriptor.kind === 'composite') {
-      const presets = [{
-        exportId: descriptor.id,
-        kind: 'composite',
-        name: localized(descriptor.name, 'en'),
-        description: localized(descriptor.description, 'en'),
-        icon: descriptor.icon,
-        members: descriptor.members.map(member => member.id),
-      }]
-      for (const member of descriptor.members) {
-        presets.push({
-          exportId: member.id,
-          kind: 'preset',
-          name: localized(member.name, 'en'),
-          description: localized(member.description, 'en'),
-          icon: member.icon,
-          sourcePresetId: member.id,
-          hooks: this.exportedHooks(member),
-        })
+    const presets = []
+    const seen = new Set()
+    const visiting = new Set()
+    const cycleIds = findCompositeCycleIds(this.config.composites)
+    const collect = (node) => {
+      if (seen.has(node.id)) return
+      if (visiting.has(node.id) || (node.kind === 'composite' && cycleIds.has(node.id))) {
+        fail('invalid', 'Cannot export a composite preset with cyclic references')
       }
-      return this.exportDocument(presets)
+      visiting.add(node.id)
+      if (node.kind === 'composite') {
+        presets.push({
+          exportId: node.id,
+          kind: 'composite',
+          name: localized(node.name, 'en'),
+          description: localized(node.description, 'en'),
+          icon: node.icon,
+          mode: node.mode,
+          stopOnError: node.stopOnError === true,
+          members: [...node.memberIds],
+        })
+        seen.add(node.id)
+        for (const member of node.members) collect(member)
+      } else {
+        presets.push({
+          exportId: node.id,
+          kind: 'preset',
+          name: localized(node.name, 'en'),
+          description: localized(node.description, 'en'),
+          icon: node.icon,
+          sourcePresetId: node.id,
+          hooks: this.exportedHooks(node),
+        })
+        seen.add(node.id)
+      }
+      visiting.delete(node.id)
     }
-    return this.exportDocument([{
-      exportId: descriptor.id,
-      kind: 'preset',
-      name: localized(descriptor.name, 'en'),
-      description: localized(descriptor.description, 'en'),
-      icon: descriptor.icon,
-      sourcePresetId: descriptor.id,
-      hooks: this.exportedHooks(descriptor),
-    }])
+    collect(descriptor)
+    return this.exportDocument(presets)
   }
 
   exportDocument(presets) {
@@ -1093,12 +1227,15 @@ export class PresetManager {
         if (!Array.isArray(item.members) || item.members.length === 0) {
           fail('invalid', `Imported composite "${item.name}" needs members`)
         }
+        if (item.mode !== undefined && !isCompositeMode(item.mode)) {
+          fail('invalid', `Imported composite "${item.name}" has an unsupported mode`)
+        }
+        if (item.stopOnError !== undefined && typeof item.stopOnError !== 'boolean') {
+          fail('invalid', `Imported composite "${item.name}" has an invalid stopOnError value`)
+        }
         for (const member of item.members) {
           if (!isNonEmptyString(member) || !exportIds.has(member)) {
             fail('invalid', `Imported composite "${item.name}" references an unknown member`)
-          }
-          if (payload.presets.find(entry => entry.exportId === member)?.kind === 'composite') {
-            fail('invalid', 'Composite presets cannot contain another composite preset')
           }
         }
         composites.push({
@@ -1107,6 +1244,8 @@ export class PresetManager {
           description: typeof item.description === 'string' ? item.description : '',
           icon: isNonEmptyString(item.icon) ? item.icon : '🧩',
           enabled: false,
+          mode: item.mode ?? 'concurrent',
+          stopOnError: item.stopOnError === true,
           members: unique(item.members.map(member => idMap.get(member))),
         })
         continue
@@ -1152,6 +1291,9 @@ export class PresetManager {
         approvals: {},
       })
     }
+    if (findCompositeCycleIds(composites).size > 0) {
+      fail('invalid', 'Imported composite presets cannot reference each other in a cycle')
+    }
     this.commit((config) => {
       config.custom.push(...custom)
       config.composites.push(...composites)
@@ -1172,11 +1314,8 @@ export class PresetManager {
 
 function clientActionTypesOf(descriptor) {
   if (descriptor === undefined || descriptor === null) return []
-  const hooks = descriptor.kind === 'composite'
-    ? descriptor.members.flatMap(member => member?.hooks ?? [])
-    : descriptor.hooks
   return unique(
-    (hooks ?? [])
+    collectDescriptorHooks(descriptor)
       .filter(hook => hook.clientSide === true)
       .map(hook => hook.action.type),
   )
@@ -1197,5 +1336,3 @@ function projectHook(hook) {
     approvalRequired: hook.approvalRequired,
   }
 }
-
-
