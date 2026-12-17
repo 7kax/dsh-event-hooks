@@ -17,10 +17,10 @@ pnpm pack
 npm pack
 ```
 
-This produces `dsh-event-hooks-1.0.0.tgz`. Users install the tarball through the normal plugin flow, for example:
+This produces `dsh-event-hooks-1.0.1.tgz`. Users install the tarball through the normal plugin flow, for example:
 
 ```sh
-dsh plugin --profile <profile> add ./dsh-event-hooks-1.0.0.tgz
+dsh plugin --profile <profile> add ./dsh-event-hooks-1.0.1.tgz
 ```
 
 or through **Plugins → Add plugin** with the tarball file. A local directory can also be installed by selecting the directory or by using Plugin Manager's `install_bundle` with the directory path.
@@ -35,7 +35,7 @@ The bundle has no install scripts and no runtime dependencies. Its only imports 
 
 ## npm publication
 
-The current public release is `dsh-event-hooks@1.0.0`: https://www.npmjs.com/package/dsh-event-hooks
+The current public release is `dsh-event-hooks@1.0.1`: https://www.npmjs.com/package/dsh-event-hooks
 
 1. Change the version in `package.json` (SemVer).
 2. Add repository/homepage metadata if publishing under your own namespace.

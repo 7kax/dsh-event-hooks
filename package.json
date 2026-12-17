@@ -1,6 +1,6 @@
 {
   "name": "dsh-event-hooks",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Event-driven automation for DeepSeek Harness: turns agent lifecycle events into notifications, webhooks, scripts, and other actions through visual presets.",
   "private": false,
   "type": "module",
