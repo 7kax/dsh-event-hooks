@@ -5,6 +5,15 @@
   "private": false,
   "type": "module",
   "license": "MIT",
+  "author": "7kax",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/7kax/dsh-event-hooks.git"
+  },
+  "homepage": "https://github.com/7kax/dsh-event-hooks#readme",
+  "bugs": {
+    "url": "https://github.com/7kax/dsh-event-hooks/issues"
+  },
   "engines": {
     "dsh": ">=0.2.2-rc.5 <0.3.0 || ^0.3.0-rc.2",
     "node": ">=22"

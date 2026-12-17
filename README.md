@@ -4,7 +4,7 @@ Event-driven automation for DeepSeek Harness (DSH). The plugin watches agent lif
 
 Open **Settings → Event hooks** after installing the bundle.
 
-[中文说明](README.zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Developer guide](docs/DEVELOPER.md) · [User guide](docs/USER_GUIDE.md) · [Scenarios](docs/SCENARIOS.md) · [Publishing](docs/PUBLISHING.md)
+[Source code](https://github.com/7kax/dsh-event-hooks) · [中文说明](README.zh.md) · [Architecture](docs/ARCHITECTURE.md) · [Developer guide](docs/DEVELOPER.md) · [User guide](docs/USER_GUIDE.md) · [Scenarios](docs/SCENARIOS.md) · [Publishing](docs/PUBLISHING.md)
 
 ## What it does
 

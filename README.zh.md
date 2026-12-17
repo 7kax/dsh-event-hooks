@@ -4,7 +4,7 @@
 
 安装后打开 **设置 → 事件钩子** 即可使用。
 
-[English](README.md) · [架构设计](docs/ARCHITECTURE.md) · [开发者扩展](docs/DEVELOPER.md) · [使用说明](docs/USER_GUIDE.zh.md) · [典型场景](docs/SCENARIOS.md) · [发布说明](docs/PUBLISHING.md)
+[源代码](https://github.com/7kax/dsh-event-hooks) · [English](README.md) · [架构设计](docs/ARCHITECTURE.md) · [开发者扩展](docs/DEVELOPER.md) · [使用说明](docs/USER_GUIDE.zh.md) · [典型场景](docs/SCENARIOS.md) · [发布说明](docs/PUBLISHING.md)
 
 ## 主要能力
 

@@ -1,12 +1,12 @@
 {
   "format": 1,
   "title": {
-    "en": "Event hooks index",
+    "en": "Event hooks plugin index",
     "zh": "事件钩子插件索引"
   },
   "description": {
-    "en": "A sample DSH plugin index serving dsh-event-hooks.",
-    "zh": "一个提供 dsh-event-hooks 的 DSH 插件索引示例。"
+    "en": "A DSH plugin index for the dsh-event-hooks bundle.",
+    "zh": "提供 dsh-event-hooks 组合包的 DSH 插件索引。"
   },
   "plugins": [
     {
@@ -20,7 +20,11 @@
         "zh": "通过可视化预设将 Agent 生命周期事件转换为通知、Webhook、Shell 命令等自动化行为。"
       },
       "icon": "icons/event-hooks.svg",
-      "author": "dsh-event-hooks contributors",
+      "author": "7kax",
+      "homepage": "https://github.com/7kax/dsh-event-hooks#readme",
+      "repository": {
+        "url": "https://github.com/7kax/dsh-event-hooks"
+      },
       "versions": [
         {
           "version": "1.0.0",
