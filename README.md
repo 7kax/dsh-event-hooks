@@ -19,6 +19,8 @@ Open **Settings → Event hooks** after installing the bundle.
 
 The bundle is a DSH bundle whose `cordis.patch.yml` inserts one Host row named `dsh-event-hooks`.
 
+- **npm package:** `dsh plugin --profile <profile> add dsh-event-hooks` (https://www.npmjs.com/package/dsh-event-hooks).
+- **Plugin market:** add the index source `https://7kax.github.io/dsh-event-hooks/index.json` in **Plugins → Discover → Add index source**, then install the listed version.
 - **DSH Desktop / Web UI:** open **Plugins**, choose **Add plugin** (or the local-directory install action), and select this package directory.
 - **Plugin Manager tool:** `install_bundle` with the absolute path of this directory as `target`.
 

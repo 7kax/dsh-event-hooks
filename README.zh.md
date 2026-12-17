@@ -19,6 +19,8 @@
 
 本包是一个 DSH bundle，`cordis.patch.yml` 插入一个名为 `dsh-event-hooks` 的 Host 插件行。
 
+- **npm 包**：`dsh plugin --profile <profile> add dsh-event-hooks`（https://www.npmjs.com/package/dsh-event-hooks）。
+- **插件市场**：在 **插件（Plugins）→ 发现（Discover）→ 添加索引源（Add index source）** 中填入 `https://7kax.github.io/dsh-event-hooks/index.json`，然后安装列表中的版本。
 - **DSH 桌面端 / 网页端**：打开 **插件（Plugins）** → **添加插件（Add plugin）**（或安装本地目录的操作），选择本目录。
 - **Plugin Manager 工具**：使用 `install_bundle`，`target` 填本目录的绝对路径。
 

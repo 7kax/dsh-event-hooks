@@ -35,6 +35,8 @@ The bundle has no install scripts and no runtime dependencies. Its only imports 
 
 ## npm publication
 
+The current public release is `dsh-event-hooks@1.0.0`: https://www.npmjs.com/package/dsh-event-hooks
+
 1. Change the version in `package.json` (SemVer).
 2. Add repository/homepage metadata if publishing under your own namespace.
 3. Run `npm publish --access public` (or `pnpm publish`).
@@ -44,7 +46,13 @@ The bundle has no install scripts and no runtime dependencies. Its only imports 
 
 ## Plugin index / DSH plugin market
 
-DSH's experimental **Custom plugin indexes** feature reads a static JSON index (format 1). `market/index.json` in this repository is a ready-to-serve example for the npm package `dsh-event-hooks`:
+DSH's experimental **Custom plugin indexes** feature reads a static JSON index (format 1). `market/index.json` in this repository is a ready-to-serve index for the npm package `dsh-event-hooks`, deployed at:
+
+```text
+https://7kax.github.io/dsh-event-hooks/index.json
+```
+
+The repository's `.github/workflows/pages.yml` deploys `market/` to GitHub Pages on every push to `main`.
 
 ```text
 market/
