@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Event hooks index",
+    "zh": "事件钩子插件索引"
+  },
+  "description": {
+    "en": "A sample DSH plugin index serving dsh-event-hooks.",
+    "zh": "一个提供 dsh-event-hooks 的 DSH 插件索引示例。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-event-hooks",
+      "title": {
+        "en": "Event hooks",
+        "zh": "事件钩子"
+      },
+      "description": {
+        "en": "Turns agent lifecycle events into notifications, webhooks, shell commands, and other actions through visual presets.",
+        "zh": "通过可视化预设将 Agent 生命周期事件转换为通知、Webhook、Shell 命令等自动化行为。"
+      },
+      "icon": "icons/event-hooks.svg",
+      "author": "dsh-event-hooks contributors",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1797379200,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.2-rc.5 <0.3.0 || ^0.3.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}

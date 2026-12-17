@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "builtins": {
+    "builtin.browser-notification": {
+      "enabled": true,
+      "params": {
+        "events": ["task.completed", "user.input_required"],
+        "minDurationSec": 0,
+        "title": "Agent status"
+      },
+      "approvals": {}
+    },
+    "builtin.sound": {
+      "enabled": true,
+      "params": {
+        "events": ["task.completed", "user.input_required"],
+        "sound": "chime",
+        "volume": 0.7
+      },
+      "approvals": {}
+    },
+    "builtin.long-task": {
+      "enabled": false,
+      "params": {
+        "minDurationSec": 60,
+        "title": "Long task finished"
+      },
+      "approvals": {}
+    },
+    "builtin.phone": {
+      "enabled": false,
+      "params": {
+        "events": ["task.completed"],
+        "webhookUrl": "https://example.invalid/phone-hook",
+        "method": "POST"
+      },
+      "approvals": {}
+    },
+    "builtin.code-check": {
+      "enabled": false,
+      "params": {
+        "events": ["task.completed"],
+        "command": "npm run lint",
+        "timeoutMs": 60000
+      },
+      "approvals": {}
+    },
+    "builtin.state-link": {
+      "enabled": false,
+      "params": {
+        "webhookUrl": "https://example.invalid/state-hook",
+        "method": "POST"
+      },
+      "approvals": {}
+    }
+  },
+  "custom": [
+    {
+      "id": "preset_remote_work",
+      "name": "Remote work reminder",
+      "description": "Alerts when a long task finishes or input is needed.",
+      "icon": "🔔",
+      "enabled": false,
+      "sourcePresetId": "builtin.browser-notification",
+      "hooks": [
+        {
+          "id": "h_long_done",
+          "events": ["task.completed"],
+          "condition": "duration_ms > 60000",
+          "action": {
+            "type": "browser-notification",
+            "params": {
+              "title": "Long task done",
+              "bodyTemplate": "{{type}} · {{project}}"
+            }
+          }
+        }
+      ],
+      "approvals": {}
+    }
+  ],
+  "composites": [
+    {
+      "id": "composite_remote_dev",
+      "name": "Remote development mode",
+      "description": "Browser notification, sound, and the long task reminder together.",
+      "icon": "🧩",
+      "enabled": false,
+      "members": [
+        "builtin.browser-notification",
+        "builtin.sound",
+        "preset_remote_work"
+      ]
+    }
+  ]
+}

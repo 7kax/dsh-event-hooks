@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Event hooks",
+    "description": "Turns agent lifecycle events such as task start, completion, waiting for input, failure, agent status changes, and tool calls into browser notifications, sounds, webhooks, shell commands, logs, and desktop notifications. Open Settings > Event hooks to enable built-in presets, adjust their public parameters, fork them into custom presets, combine presets, import or export JSON, and test a preset or action without running an agent task. Presets contain event-condition-action hooks; conditions are simple field comparisons combined with && and ||. Browser notifications and sounds run while the DSH Web or Desktop page is open and follow the browser's permission and audio rules; desktop notifications require the DSH Desktop app. Exports omit webhook URLs, authorization values, and other sensitive parameters. Imported presets start disabled, and shell commands need explicit approval after an import or a command change. Configuration is stored locally in $DSH_HOME/event-hooks/config.json."
+  }
+}
